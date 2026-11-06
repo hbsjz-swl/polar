@@ -236,6 +236,8 @@ public class DlcCli {
                             + "  并发=" + sub.getMaxConcurrent()
                             + "  超时=" + sub.getTimeoutSeconds() + "s"
                             + " (硬上限 " + sub.getMaxTimeoutSeconds() + "s)" + ANSI_RESET);
+                    System.out.println(ANSI_DIM + "  Responses 历史回放兼容: "
+                            + properties.getResponses().getReplayToolCallId() + ANSI_RESET);
                     continue;
                 }
                 if (trimmed.toLowerCase().startsWith("/install ")) {

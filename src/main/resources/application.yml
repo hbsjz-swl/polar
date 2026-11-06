@@ -7,8 +7,8 @@ spring:
       api-key: ${spring.ai.openai.api-key:placeholder}
       # DLC currently supports the Responses API only.
       responses:
-        base-url: ${SPRING_AI_OPENAI_RESPONSES_BASE_URL:https://dashscope.aliyuncs.com/compatible-mode/v1}
-        model: ${SPRING_AI_OPENAI_RESPONSES_MODEL:qwen3.8-27b}
+        base-url: ${SPRING_AI_OPENAI_RESPONSES_BASE_URL:https://apihub.agnes-ai.com/v1/responses}
+        model: ${SPRING_AI_OPENAI_RESPONSES_MODEL:agnes-3.0-flash}
 
 server:
   port: ${SERVER_PORT:19869}
@@ -38,6 +38,11 @@ dlc:
     timeout-seconds: ${DLC_SUBAGENT_TIMEOUT:300}
     max-timeout-seconds: ${DLC_SUBAGENT_MAX_TIMEOUT:600}
     max-prompt-chars: ${DLC_SUBAGENT_MAX_PROMPT:32000}
+  # 旧会话历史回放兼容：auto = 已知需要 itemId 的网关预补、其它网关遇到该 400 才补；
+  # always = 每轮都补；never = 不补。补的 id 只存在于本次请求，不写入会话文件。
+  # 官方 OpenAI 网关（store=false 按值重放）请保持 auto 或设 never。
+  responses:
+    replay-tool-call-id: ${DLC_RESPONSES_REPLAY_TOOL_CALL_ID:auto}
   channels:
     wecom:
       enabled: ${DLC_WECOM_ENABLED:true}

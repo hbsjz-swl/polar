@@ -49,8 +49,30 @@ public class DlcProperties {
     /** Subagent 配置 */
     private SubagentConfig subagent = new SubagentConfig();
 
+    /** Responses API 历史回放兼容性配置 */
+    private ResponsesConfig responses = new ResponsesConfig();
+
     public SubagentConfig getSubagent() { return subagent; }
     public void setSubagent(SubagentConfig subagent) { this.subagent = subagent; }
+    public ResponsesConfig getResponses() { return responses; }
+    public void setResponses(ResponsesConfig responses) { this.responses = responses; }
+
+    /**
+     * Responses API 历史回放兼容性。
+     *
+     * <p>旧会话里存在没有 itemId 的 tool_call part，重放成 function_call 输入项时
+     * 部分兼容网关会拒绝；官方 OpenAI 在 store=false 下按值重放，id 是可选的，
+     * 伪造 id 反而可能触发 "Item with id ... not found"。因此默认 auto：
+     * 只对已知需要 id 的网关预先补齐，其它网关遇到该特定 400 才补，
+     * 且只在本次请求的内存副本上做，绝不写入会话文件。</p>
+     */
+    public static class ResponsesConfig {
+        /** auto = 已知网关预补 / 其它网关遇 400 再补；always = 每轮都补；never = 关闭 */
+        private String replayToolCallId = "auto";
+
+        public String getReplayToolCallId() { return replayToolCallId; }
+        public void setReplayToolCallId(String replayToolCallId) { this.replayToolCallId = replayToolCallId; }
+    }
 
     /**
      * Subagent（子代理委派）配置。

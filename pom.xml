@@ -19,7 +19,9 @@
 
     <properties>
         <java.version>17</java.version>
-        <spring-ai.version>2.1.0-M1</spring-ai.version>
+        <!-- Spring AI 2.1.0-RC1 (2026-10-23). Built against Spring Boot 4.2.0-RC1;
+             the Boot parent stays on 4.1.0 until 2.1 GA. -->
+        <spring-ai.version>2.1.0-RC1</spring-ai.version>
         <tamboui.version>0.2.0-SNAPSHOT</tamboui.version>
     </properties>
 

@@ -189,6 +189,21 @@ public final class AgentLoop {
 
         TokenUsage usage = new TokenUsage();
         boolean textReplayRequired = false;
+        // Gateway compatibility for legacy tool-call history. This flag only affects
+        // the messages handed to this turn's Prompt; the transcript and the persisted
+        // session keep their original parts (see ResponsesReplayCompat).
+        ResponsesReplayCompat.Mode replayMode = ResponsesReplayCompat.Mode.parse(
+                properties.getResponses().getReplayToolCallId());
+        boolean repairToolCallIds = replayMode == ResponsesReplayCompat.Mode.ALWAYS
+                || (replayMode == ResponsesReplayCompat.Mode.AUTO
+                        && ResponsesReplayCompat.prefersSyntheticIds(model.getOptions().getBaseUrl()));
+        // Some OpenAI-compatible gateways translate Responses input into a
+        // ChatCompletion request whose validator rejects input_image parts. Known
+        // hosts skip the guaranteed 400; unknown hosts are handled by retry-on-400.
+        // Like the id repair, this only affects this turn's Prompt, never the
+        // transcript, so official OpenAI still receives the screenshot unchanged.
+        boolean stripImageParts = ResponsesReplayCompat.prefersNoImageInput(
+                model.getOptions().getBaseUrl());
         boolean toolExecuted = false;
         int autoContinue = 0;
         int gateRedrive = 0;
@@ -230,8 +245,13 @@ public final class AgentLoop {
                     + new GoalContract(input, MAX_ITERATIONS).render(step, turnGuard.toolCallsUsed());
             var options = model.getOptions().mutate()
                     .toolCallbacks(List.of(active)).build();
-            Prompt prompt = new Prompt(textReplayRequired
-                    ? textReplay(messages) : List.copyOf(messages), options);
+            // Sanitise the final request list, including a flattened text replay:
+            // textReplay() deliberately keeps the newest screenshot, which would
+            // otherwise re-trigger the same 400 on the fallback request.
+            List<Message> requestMessages = ResponsesReplayCompat.repair(
+                    textReplayRequired ? textReplay(messages) : List.copyOf(messages),
+                    repairToolCallIds, stripImageParts);
+            Prompt prompt = new Prompt(requestMessages, options);
             // Replace the system message with the goal-annotated copy for this request
             // only; the transcript keeps the unannotated original so the contract is
             // never persisted twice.
@@ -240,6 +260,35 @@ public final class AgentLoop {
             try {
                 response = streamResponse(model, prompt, sink);
             } catch (RuntimeException e) {
+                // Some gateways demand an id on replayed function_call items. Repair
+                // that one request before giving up the typed history: text replay
+                // below flattens every tool result into prose, which loses the
+                // structure a long-running task needs. Official OpenAI never reaches
+                // here, because with store=false it accepts id-less items.
+                if (!textReplayRequired && !repairToolCallIds
+                        && replayMode == ResponsesReplayCompat.Mode.AUTO
+                        && containsNativeReplay(messages)
+                        && ResponsesReplayCompat.needsRepair(messages)
+                        && isBadRequest(e)
+                        && ResponsesReplayCompat.isInputReplayRejection(e)) {
+                    repairToolCallIds = true;
+                    log.warn("Gateway rejected replayed function_call items; retrying with synthetic item ids");
+                    step--;
+                    continue;
+                }
+                // Some gateways translate Responses input into a ChatCompletion
+                // request whose validator only models text parts; an input_image
+                // becomes {'type':'unknown'} and the whole message is rejected.
+                // Drop attachments for this and all following requests, but keep
+                // the typed history so a long task can continue with text tools.
+                if (!stripImageParts && ResponsesReplayCompat.hasImagePart(messages)
+                        && isBadRequest(e)
+                        && ResponsesReplayCompat.isImagePartRejection(e)) {
+                    stripImageParts = true;
+                    log.warn("Gateway rejected image content parts; retrying without attachments");
+                    step--;
+                    continue;
+                }
                 if (!textReplayRequired && containsNativeReplay(messages) && isBadRequest(e)) {
                     // Some OpenAI-compatible gateways reject typed history
                     // during stateless replay. Retry only the rejected request

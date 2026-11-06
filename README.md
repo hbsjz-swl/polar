@@ -18,7 +18,7 @@
 - 目标驱动循环：每轮重注入原始目标与成功判定契约，剩余预算实时可见
 - `polar exec --jsonl` 无交互执行模式
 - 有界的子 Agent 委派（独立会话、超时、取消）
-- 使用 Spring AI 2.1.0-M1 的 OpenAI Responses API；服务端需要提供 `/v1/responses`
+- 使用 Spring AI 2.1.0-RC1 的 OpenAI Responses API；服务端需要提供 `/v1/responses`
 - 支持 Responses API 工具调用、流式推理以及可复用的专家子 Agent
 - 首次启动交互式配置，无需手动编辑配置文件
 
@@ -390,6 +390,50 @@ POST /api/agent/{taskId}/cancel      取消指定任务
 curl -s localhost:19869/api/session/cli/agents
 curl -s -XPOST localhost:19869/api/agent/7f3c1a20-9b4e-4c8d-a1f2-5e6d7c8b9a01/cancel
 ```
+
+### Responses API 历史回放兼容
+
+早期版本留下的会话里，部分历史工具调用没有 `itemId`。Responses API 会把这些调用重放成
+`function_call` 输入项，而某些兼容网关（如 agnes）要求该输入项必须带 `fc_` 前缀的 `id`，
+否则整条请求报 `400 ... data did not match any variant of untagged enum ResponseInput`。
+官方 OpenAI 网关在 `store=false` 下是按值重放、`id` 本就可选，伪造 id 反而可能触发
+`Item with id ... not found`，所以这个兼容处理**默认只对已知需要 id 的网关启用**。
+
+| 值 | 行为 |
+|----|------|
+| `auto`（默认） | 已知网关（agnes）每轮预补；其它网关先按原生形态发，只有遇到上述特定 400 才补 id 重试；仍失败再退回扁平文本重放 |
+| `always` | 每轮都补，适合确定需要 id 的网关，省掉一次失败请求 |
+| `never` | 完全不补，行为与旧版一致（400 后直接走文本重放）。官方 OpenAI 网关可用 |
+
+补出来的 id 只存在于**本次请求的消息副本**里：会话内存对象和 `.dlc/sessions/*.md` 都不会被改写，
+新会话本来就有真实 `itemId`，不受影响。三种配置方式：
+
+```properties
+# ~/.dlc/config.properties（/config 向导可交互设置，改完立即生效）
+replay-tool-call-id=auto
+```
+
+```bash
+DLC_RESPONSES_REPLAY_TOOL_CALL_ID=never polar
+```
+
+### 图片输入兼容（浏览器截图）
+
+浏览器任务会把最新截图作为「文本 + 图片」的多 part `UserMessage` 注入，Spring AI 把它映射成
+Responses 的 `input_text` + `input_image` content 数组。部分兼容网关（如 agnes）会把 Responses
+输入转成 ChatCompletion 请求来校验，其校验器只建模文本类 part，图片 part 会变成
+`{'type':'unknown'}` 并导致 `400 ... validation errors for ChatCompletionRequest`。实测
+`input_image` / `image_url` / `input_file` 各种写法都被拒，无法靠换格式绕过。
+
+处理与上面的 id 兼容同构，且同样只作用于本次 `Prompt` 的消息副本：
+
+- 已知不支持的网关：本次请求直接剥掉附件，并在文本里说明「附件已省略，请改用 `get_text` /
+  accessibility snapshot 等文本类工具」，避免模型对着不存在的图片空转。
+- 未知网关：先按原生形态发送，只有遇到这个特定 400 才剥图重试；**官方 OpenAI 收到的请求字节不变**。
+- 扁平文本重放（`textReplay()`）也经过同一层净化，否则降级请求带着截图会再次触发同一个 400。
+
+内存 transcript 与 `.dlc/sessions/*.md` 都不改；要彻底不生成截图仍用现有的
+`DLC_VISION=false`（`/config` 里的 `vision-enabled`）。
 
 ### HTTP / WebSocket
 

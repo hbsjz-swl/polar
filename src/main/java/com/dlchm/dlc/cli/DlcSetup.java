@@ -31,6 +31,7 @@ public class DlcSetup {
     private static final String KEY_SUBAGENT_MAX_CONCURRENT = "subagent-max-concurrent";
     private static final String KEY_SUBAGENT_TIMEOUT = "subagent-timeout";
     private static final String KEY_SUBAGENT_MAX_TIMEOUT = "subagent-max-timeout";
+    private static final String KEY_REPLAY_TOOL_CALL_ID = "replay-tool-call-id";
 
     /**
      * 每项：配置键、提示标签、中文说明、默认值。
@@ -54,6 +55,12 @@ public class DlcSetup {
             new Field(KEY_SUBAGENT_MAX_TIMEOUT, "超时硬上限 (秒)",
                     "调用方传入的超时被强制压到不超过此值，防止一次委派长期占用线程池",
                     "600"),
+    };
+
+    private static final Field[] RESPONSES_FIELDS = {
+            new Field(KEY_REPLAY_TOOL_CALL_ID, "工具调用历史兼容模式 (auto/always/never)",
+                    "恢复旧会话时，是否给缺少 itemId 的历史工具调用补一个临时 fc_ 前缀 id。auto = 已知需要 id 的兼容网关预补、其它网关遇到该 400 才补（默认）；always = 每轮都补；never = 不补。官方 OpenAI 网关 store=false 按值重放时 id 本就可选，建议保持 auto 或设 never",
+                    "auto"),
     };
 
     /**
@@ -150,6 +157,11 @@ public class DlcSetup {
         for (Field field : SUBAGENT_FIELDS) {
             writeField(writer, config, field.key(), field.comment());
         }
+        writer.write("\n# ── Responses API 历史回放兼容 ──\n");
+        writer.write("# 只影响旧会话的请求体，不会改写会话文件；官方 OpenAI 网关请用 auto 或 never。\n");
+        for (Field field : RESPONSES_FIELDS) {
+            writeField(writer, config, field.key(), field.comment());
+        }
     }
 
     /**
@@ -171,6 +183,9 @@ public class DlcSetup {
 
     private static String defaultOf(String key) {
         for (Field field : SUBAGENT_FIELDS) {
+            if (field.key().equals(key)) return field.def();
+        }
+        for (Field field : RESPONSES_FIELDS) {
             if (field.key().equals(key)) return field.def();
         }
         return switch (key) {
@@ -230,6 +245,16 @@ public class DlcSetup {
             existing.setProperty(field.key(), value);
         }
 
+        System.out.println();
+        System.out.println(ANSI_CYAN + "  ── Responses API 历史回放兼容 ──" + ANSI_RESET);
+        System.out.println(ANSI_DIM + "  仅影响旧会话的请求体，不会改写会话文件。" + ANSI_RESET);
+        System.out.println();
+        for (Field field : RESPONSES_FIELDS) {
+            String current = existing.getProperty(field.key(), field.def());
+            String value = promptRequired(console, reader, field.label(), current, field.comment());
+            existing.setProperty(field.key(), value);
+        }
+
         Properties config = new Properties();
         config.setProperty(KEY_BASE_URL, baseUrl);
         config.setProperty(KEY_API_KEY, apiKey);
@@ -237,6 +262,9 @@ public class DlcSetup {
         // Copy the subagent keys collected above; runSetupWizard receives and
         // mutates `existing`, so the properties are already set there.
         for (Field field : SUBAGENT_FIELDS) {
+            config.setProperty(field.key(), existing.getProperty(field.key(), field.def()));
+        }
+        for (Field field : RESPONSES_FIELDS) {
             config.setProperty(field.key(), existing.getProperty(field.key(), field.def()));
         }
 
@@ -332,6 +360,8 @@ public class DlcSetup {
             System.setProperty("spring.ai.openai.responses.model", model);
         }
         applySubagentToSystemProperties(config);
+        // Responses replay compatibility is a Spring-bound dlc.* property too.
+        setIfPresent("dlc.responses.replay-tool-call-id", config, KEY_REPLAY_TOOL_CALL_ID);
     }
 
     /**
@@ -378,6 +408,18 @@ public class DlcSetup {
                 subagent.getTimeoutSeconds(), 1));
         subagent.setMaxTimeoutSeconds(parseInt(config, KEY_SUBAGENT_MAX_TIMEOUT,
                 subagent.getMaxTimeoutSeconds(), 1));
+        String replayMode = config.getProperty(KEY_REPLAY_TOOL_CALL_ID);
+        if (replayMode != null && !replayMode.isBlank()) {
+            String value = replayMode.trim();
+            if (value.equalsIgnoreCase("auto") || value.equalsIgnoreCase("always")
+                    || value.equalsIgnoreCase("never")) {
+                properties.getResponses().setReplayToolCallId(value);
+            } else {
+                System.err.println(ANSI_YELLOW + "Warning: " + KEY_REPLAY_TOOL_CALL_ID
+                        + " 只能是 auto/always/never，沿用 "
+                        + properties.getResponses().getReplayToolCallId() + ANSI_RESET);
+            }
+        }
     }
 
     private static boolean parseBoolean(String value) {
