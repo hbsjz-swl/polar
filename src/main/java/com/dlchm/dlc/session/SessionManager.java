@@ -68,6 +68,12 @@ public class SessionManager {
         return session;
     }
 
+    /** True if the id names a live in-memory session or a durable transcript on disk. */
+    public boolean exists(String id) {
+        if (id == null || id.isBlank()) return false;
+        return sessions.containsKey(id) || store.findFile(id).isPresent();
+    }
+
     /**
      * 移除会话。
      */

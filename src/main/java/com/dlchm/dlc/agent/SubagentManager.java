@@ -69,8 +69,19 @@ public class SubagentManager {
         return delegate(prompt, timeoutSeconds, null);
     }
 
-    /** Runs a bounded child turn with an optional specialist system instruction. */
     public String delegate(String prompt, Integer timeoutSeconds, String roleInstruction) {
+        return delegate(prompt, timeoutSeconds, roleInstruction, null);
+    }
+
+    /**
+     * Runs a bounded child turn with an optional specialist system instruction.
+     *
+     * <p>Passing a previous child session id as {@code resumeSessionId} resumes that
+     * child from its durable transcript instead of starting a fresh one: the child
+     * keeps its full prior context, across process restarts too. The id is the
+     * {@code agent id} surfaced in every delegation result.</p>
+     */
+    public String delegate(String prompt, Integer timeoutSeconds, String roleInstruction, String resumeSessionId) {
         DlcProperties.SubagentConfig config = properties.getSubagent();
         if (!config.isEnabled()) {
             return "Error: subagent delegation is disabled (dlc.subagent.enabled=false). "
@@ -96,6 +107,22 @@ public class SubagentManager {
         // so lowering it in `/config` throttles the next delegation instead of
         // only taking effect after a restart.
         int timeout = resolveTimeout(timeoutSeconds, config);
+        String resumeId = resumeSessionId == null ? "" : resumeSessionId.trim();
+        if (!resumeId.isEmpty()) {
+            // The resume id is a durable child session id: the transcript is loaded
+            // from the event log, so resuming works across restarts as well. A made-up
+            // id must fail loudly instead of silently creating an empty child.
+            if (!sessions.exists(resumeId)) {
+                return "Error: no prior transcript for agent id " + resumeId
+                        + ". Start a new self-contained task instead.";
+            }
+            for (Task task : tasks.values()) {
+                if ("running".equals(task.status) && resumeId.equals(task.childSessionId)) {
+                    return "Error: agent " + resumeId
+                            + " is still running; wait for it to finish before resuming it.";
+                }
+            }
+        }
         int limit = Math.max(1, config.getMaxConcurrent());
         if (!acquireSlot(limit, timeout)) {
             return "Error: all " + limit + " subagent slots are busy. Wait for one to finish, "
@@ -106,10 +133,13 @@ public class SubagentManager {
         int childDepth = depth + 1;
         Session child;
         try {
-            child = sessions.create("subagent", parentId == null ? "local" : parentId);
+            child = resumeId.isEmpty()
+                    ? sessions.create("subagent", parentId == null ? "local" : parentId)
+                    : sessions.getOrCreate(resumeId, "subagent", parentId == null ? "local" : parentId);
         } catch (RuntimeException e) {
             releaseSlot();
-            return "Error: cannot create subagent session: " + e.getMessage();
+            return "Error: cannot " + (resumeId.isEmpty() ? "create subagent" : "resume agent " + resumeId)
+                    + " session: " + e.getMessage();
         }
         Task task = new Task(id, parentId, child.getId(), prompt, Instant.now(), childDepth);
         tasks.put(id, task);
@@ -125,12 +155,13 @@ public class SubagentManager {
             String answer = future.get(timeout, TimeUnit.SECONDS);
             task.status = "completed";
             task.finishedAt = Instant.now();
-            return "Subagent " + id + " completed:\n" + answer;
+            return "Subagent " + id + " completed (agent id: " + child.getId() + "):\n" + answer;
         } catch (java.util.concurrent.TimeoutException e) {
             task.status = "timed_out";
             future.cancel(true);
             task.finishedAt = Instant.now();
-            return "Subagent " + id + " timed out after " + timeout + "s. "
+            return "Subagent " + id + " timed out after " + timeout + "s (agent id: " + child.getId()
+                    + "; pass it as the resume parameter to continue it). "
                     + "Do not re-delegate the same task unchanged; narrow it or use your own tools.";
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -142,7 +173,7 @@ public class SubagentManager {
             task.status = "failed";
             task.finishedAt = Instant.now();
             Throwable cause = e.getCause() == null ? e : e.getCause();
-            return "Subagent " + id + " failed: " + cause.getMessage();
+            return "Subagent " + id + " failed (agent id: " + child.getId() + "): " + cause.getMessage();
         } finally {
             releaseSlot();
         }

@@ -124,18 +124,19 @@ public class AgentConfiguration {
                 if (call.model() != null && !call.model().isBlank()) {
                     return "Error: this DLC instance uses one configured model; omit the optional model override.";
                 }
-                if (call.resume() != null && !call.resume().isBlank()) {
-                    return "Error: resuming a prior Task ID is not supported; provide a self-contained new task.";
-                }
                 DlcSubagentDefinition specialist = (DlcSubagentDefinition) definition;
                 String prompt = "任务描述：" + call.description() + "\n\n任务要求：\n" + call.prompt();
-                return subagentManager.delegate(prompt, null, specialist.instructions());
+                // A resume id continues the same child session from its logged
+                // transcript; null starts a fresh child as before.
+                String resume = call.resume() == null ? null : call.resume().trim();
+                return subagentManager.delegate(prompt, null, specialist.instructions(), resume);
             }
         };
         String description = """
                 Delegate one self-contained task to a named specialist.
                 Available specialists:\n%s
                 The child runs in an isolated DLC session and does not see the parent conversation. Include all facts, paths, constraints, and expected output in the task. A child cannot delegate further. Background execution is available through TaskOutput. The configured DLC model is used for every child.
+                Every result carries an agent id. Pass that id via the resume parameter to continue the same specialist with its full prior context preserved (across restarts too). A resumed child still does not see this parent conversation, so a follow-up prompt must still name everything it refers to.
                 """;
         return TaskTool.builder()
                 .subagentTypes(new SubagentType(resolver, executor))
