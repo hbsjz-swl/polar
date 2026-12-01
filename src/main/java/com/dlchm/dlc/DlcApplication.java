@@ -63,9 +63,18 @@ public class DlcApplication {
         cliThread.start();
     }
 
+    private static String jsonString(String value) {
+        try {
+            return new ObjectMapper().writeValueAsString(value);
+        } catch (Exception e) {
+            return "\"\"";
+        }
+    }
+
     /** Headless, scriptable mode. Every stream event is emitted as one JSON line. */
     private static int runExec(ConfigurableApplicationContext context, String[] args) {
         boolean jsonl = false;
+        boolean dream = false;
         String sessionId = null;
         List<String> promptParts = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
@@ -73,16 +82,26 @@ public class DlcApplication {
             if (arg.startsWith("--spring.") || arg.startsWith("--dlc.")) continue;
             if ("--jsonl".equals(arg)) {
                 jsonl = true;
+            } else if ("--dream".equals(arg)) {
+                dream = true;
             } else if ("--session".equals(arg) && i + 1 < args.length) {
                 sessionId = args[++i];
             } else if ("--help".equals(arg)) {
                 System.out.println("Usage: polar exec [--jsonl] [--session ID] PROMPT");
+                System.out.println("       polar exec --dream     (consolidate long-term memory now)");
                 return 0;
             } else {
                 promptParts.add(arg);
             }
         }
         String prompt = String.join(" ", promptParts).trim();
+        if (dream) {
+            CodingAgent agent = context.getBean(CodingAgent.class);
+            for (String line : agent.dreamer().dreamNow("local")) {
+                System.out.println(jsonl ? "{\"type\":\"DREAM\",\"data\":" + jsonString(line) + "}" : line);
+            }
+            return 0;
+        }
         if (prompt.isBlank()) {
             try {
                 prompt = new String(System.in.readAllBytes(), StandardCharsets.UTF_8).trim();

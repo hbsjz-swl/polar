@@ -75,6 +75,31 @@ public class DlcProperties {
     }
 
     /**
+     * 记忆整理（agent-utils AutoDream）配置。
+     *
+     * <p>Dreamer 定期回看整个记忆库，去重、合并、清理过时条目。触发条件是
+     * 「距上次整理超过 after-hours 小时」且「期间完成了 after-sessions 个回合」，两者同时满足才触发，
+     * 因此不会在每次对话后都跑。auto-apply 直接改记忆库（agent-utils 默认）；propose 只在
+     * 记忆目录的 .dream-proposals/ 下生成一份整理稿，不动现有记忆。</p>
+     */
+    public static class DreamConfig {
+        private boolean enabled = true;
+        /** auto-apply = 直接应用整理结果；propose = 只生成整理稿 */
+        private String mode = "auto-apply";
+        private int afterHours = 24;
+        private int afterSessions = 10;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getMode() { return mode; }
+        public void setMode(String mode) { this.mode = mode; }
+        public int getAfterHours() { return afterHours; }
+        public void setAfterHours(int afterHours) { this.afterHours = afterHours; }
+        public int getAfterSessions() { return afterSessions; }
+        public void setAfterSessions(int afterSessions) { this.afterSessions = afterSessions; }
+    }
+
+    /**
      * Subagent（子代理委派）配置。
      *
      * <p>子代理跑在独立会话里，共享父代理的工具集但不共享历史。默认开启，
@@ -118,6 +143,10 @@ public class DlcProperties {
 
     /** Channels 配置 */
     private ChannelsConfig channels = new ChannelsConfig();
+    private DreamConfig dream = new DreamConfig();
+
+    public DreamConfig getDream() { return dream; }
+    public void setDream(DreamConfig dream) { this.dream = dream; }
 
     public String getWorkspace() { return workspace; }
     public void setWorkspace(String workspace) { this.workspace = workspace; }

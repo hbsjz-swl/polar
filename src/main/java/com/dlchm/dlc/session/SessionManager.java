@@ -38,6 +38,9 @@ public class SessionManager {
             Session loaded = new Session(sessionId, channelType, userId);
             loaded.replaceHistory(store.load(sessionId));
             loaded.getTaskState().copyFrom(store.loadTaskState(sessionId));
+            // Also upgrades a file from the previous format on first touch, and makes
+            // sure the log exists before the first append.
+            store.save(loaded);
             return loaded;
         });
         session.touch();
@@ -51,6 +54,7 @@ public class SessionManager {
     public Session create(String channelType, String userId) {
         Session session = new Session(channelType, userId);
         sessions.put(session.getId(), session);
+        store.save(session);
         enforceCapacity();
         return session;
     }
@@ -84,17 +88,21 @@ public class SessionManager {
         Session session = get(id);
         if (session != null) {
             session.clearHistory();
-            store.save(session);
+            store.clear(session);
         }
     }
 
-    /** Fork a durable transcript into a new independent session. */
+    /**
+     * Fork a durable transcript into a new independent session. The whole log is
+     * copied, covered events and boundaries included, so the fork keeps what the
+     * source can recall, not only what the source still sends to the model.
+     */
     public Session fork(String sourceId, String channelType, String userId) {
         Session source = getOrCreate(sourceId, channelType, userId);
         Session copy = create(channelType, userId);
         copy.replaceHistory(source.getHistory());
         copy.getTaskState().copyFrom(source.getTaskState());
-        store.save(copy);
+        store.copyLog(sourceId, copy);
         return copy;
     }
 

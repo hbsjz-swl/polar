@@ -7,7 +7,7 @@ import com.dlchm.dlc.session.Session;
 import com.dlchm.dlc.session.MarkdownSessionStore;
 import com.dlchm.dlc.session.TaskState;
 import com.dlchm.dlc.tools.ApprovalRequiredException;
-import com.dlchm.dlc.tools.MemoryTool;
+import com.dlchm.dlc.tools.DlcMemoryTools;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -32,7 +32,14 @@ import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.SystemMessage;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.metadata.FinishReasonCategory;
+import org.springframework.ai.chat.messages.part.ReasoningPart;
+import org.springframework.ai.chat.messages.part.StreamingParts;
 import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.model.ToolContext;
+import org.springframework.ai.session.SessionEvent;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.tool.SessionRecallTools;
 import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.content.Media;
@@ -77,6 +84,15 @@ public final class AgentLoop {
      */
     private static final int MAX_GATE_REDRIVE = 2;
     /**
+     * How many times a reply with no text and no tool call may be asked for again.
+     * One re-drive distinguishes a one-off empty completion from a model that is
+     * empty every time; the second is reported, not retried.
+     */
+    private static final int MAX_EMPTY_ANSWERS = 1;
+    /** Asked once when the model returns a reply without any text or tool call. */
+    private static final String EMPTY_ANSWER_PROMPT = "[系统提示] 你上一条回复没有任何正文内容。"
+            + "请直接给出完整的回答：用自然语言说明结论和依据，不要只输出结束标记、空白或标点。";
+    /**
      * How many consecutive tool calls may observe the same page before the turn is
      * told it is stalled. One run spent 27 calls clicking coordinates on a single
      * search form — every individual click "succeeded", so a per-call failure
@@ -94,10 +110,10 @@ public final class AgentLoop {
     private static final Pattern NEXT_STEP = Pattern.compile(
             "下一条|下一步|接下来|接着|继续(?:执行|查|做|推进|完成|搜索|操作|对比|帮你)|我就|便会|即可继续");
 
-    private final ContextCompressor compressor;
+    private final SessionCompaction compaction;
     private final ToolCallbackProvider toolProvider;
     private final SandboxPathResolver paths;
-    private final MemoryTool memory;
+    private final DlcMemoryTools memory;
     private final DlcProperties properties;
     private final AgnesRequestRateLimiter rateLimiter;
     private final ApprovalManager approvalManager;
@@ -106,10 +122,10 @@ public final class AgentLoop {
     private final String systemTemplate;
     private volatile String agentMd;
 
-    public AgentLoop(ToolCallbackProvider toolProvider, SandboxPathResolver paths, MemoryTool memory,
+    public AgentLoop(ToolCallbackProvider toolProvider, SandboxPathResolver paths, DlcMemoryTools memory,
                      DlcProperties properties, String systemTemplate,
                      AgnesRequestRateLimiter rateLimiter, ApprovalManager approvalManager,
-                     MarkdownSessionStore sessionStore) {
+                     MarkdownSessionStore sessionStore, SessionService sessionService) {
         this.toolProvider = toolProvider;
         this.paths = paths;
         this.memory = memory;
@@ -118,7 +134,7 @@ public final class AgentLoop {
         this.rateLimiter = rateLimiter;
         this.approvalManager = approvalManager;
         this.sessionStore = sessionStore;
-        this.compressor = new ContextCompressor(rateLimiter);
+        this.compaction = new SessionCompaction(sessionService, rateLimiter);
         reloadAgentMd();
     }
 
@@ -166,7 +182,9 @@ public final class AgentLoop {
                 .replace("{current_time}", ZonedDateTime.now().format(TIME_FMT))
                 .replace("{working_dir}", paths.getWorkspaceRoot().toString())
                 .replace("{agent_md}", agentMd == null ? "" : "\n\n## Project Rules\n" + agentMd)
-                .replace("{memory}", limit(memory.loadAllMemory(), 12_000))
+                // The memory guide plus the two MEMORY.md indexes; the memory bodies
+                // are read on demand through memory_view.
+                .replace("{memory}", limit(memory.systemPrompt(), 32_000))
                 // The model defaults to POSIX commands and POSIX paths no matter
                 // the host, so it has to be told which conventions apply or it
                 // writes `rm -rf` on Windows and retries variations when it fails.
@@ -207,6 +225,7 @@ public final class AgentLoop {
         boolean toolExecuted = false;
         int autoContinue = 0;
         int gateRedrive = 0;
+        int emptyAnswers = 0;
         String stalledUrl = null;
         int sameUrlStreak = 0;
         Set<String> stallAdvised = new HashSet<>();
@@ -226,10 +245,13 @@ public final class AgentLoop {
                 persist(session, messages);
                 return;
             }
-            if (properties.isContextCompressionEnabled()
-                    && compressor.compressIfNeeded(messages, callbacks,
-                    properties.getContextWindowTokens(), model)) {
-                sink.next(new StreamEvent(StreamEvent.Type.TOKEN, "[上下文已压缩]\n"));
+            if (properties.isContextCompressionEnabled()) {
+                // The strategy covers only what is in the log: log this turn's tail first.
+                persist(session, messages);
+                if (compaction.compressIfNeeded(session, messages, callbacks,
+                        properties.getContextWindowTokens(), model)) {
+                    sink.next(new StreamEvent(StreamEvent.Type.TOKEN, "[上下文已压缩]\n"));
+                }
             }
             // A spent budget disables the failing tools, not the ability to look at
             // reality: read-only observation stays available so the model can still
@@ -315,12 +337,30 @@ public final class AgentLoop {
                 // Strip the protocol markers before they reach the transcript: they are
                 // how the loop reads the verdict, not part of the answer the user reads.
                 String visible = GoalCompletion.strip(text);
+                // GA finish-reason classification (FinishReasonCategory). A blank reply
+                // used to end the turn silently — redriveReason("") finds neither a
+                // verdict nor a stall, so the client got TURN_COMPLETED with no text.
+                // A truncated or filtered reply is not re-asked: the cause is the token
+                // budget or the provider's filter, and a second identical request
+                // reproduces it. Those are reported below instead.
+                FinishReasonCategory finish = finishCategory(response);
+                boolean unfinished = finish == FinishReasonCategory.TRUNCATED
+                        || finish == FinishReasonCategory.FILTERED;
+                if (visible.isBlank() && !unfinished && emptyAnswers < MAX_EMPTY_ANSWERS) {
+                    emptyAnswers++;
+                    sink.next(new StreamEvent(StreamEvent.Type.TOKEN, "\n[模型返回了空内容，正在重试]\n"));
+                    messages.add(new UserMessage(EMPTY_ANSWER_PROMPT));
+                    persist(session, messages);
+                    continue;
+                }
                 if (!visible.equals(text)) {
                     answer = visibleAssistantMessage(answer, visible);
                 }
                 messages.add(answer);
                 persist(session, messages);
                 if (usage.hasData()) sink.next(new StreamEvent(StreamEvent.Type.USAGE, usage.toString()));
+                String notice = finishNotice(finish, visible.isBlank());
+                if (notice != null) sink.next(new StreamEvent(StreamEvent.Type.TOKEN, notice));
                 Redrive redrive = redriveReason(text, taskState, failureGuard, toolExecuted,
                         autoContinue, gateRedrive, messages);
                 if (redrive == null) return;
@@ -373,7 +413,7 @@ public final class AgentLoop {
                     result = unknownTool(name, tools.keySet());
                 } else {
                     try {
-                        result = callback.call(repairArguments(call.arguments()));
+                        result = callback.call(repairArguments(call.arguments()), toolContext());
                     } catch (ApprovalRequiredException approval) {
                         result = awaitApproval(approval, callback, call.arguments(), name, sink);
                     } catch (Exception e) {
@@ -496,17 +536,49 @@ public final class AgentLoop {
         rateLimiter.acquire();
         AtomicReference<ChatResponse> full = new AtomicReference<>();
         StringBuilder emitted = new StringBuilder();
+        // Text held back from the stream because it may still grow into a completion
+        // marker; released on the next token or with the final response.
+        StringBuilder pending = new StringBuilder();
         StringBuilder reasoning = new StringBuilder();
         new MessageAggregator().aggregate(model.stream(prompt).doOnNext(chunk -> {
             if (sink.isCancelled() || chunk.getResult() == null) return;
             AssistantMessage output = chunk.getResult().getOutput();
             String token = output.getText();
             if (token != null && !token.isEmpty()) {
-                outputEmitted.set(true);
-                sink.next(new StreamEvent(StreamEvent.Type.TOKEN, token));
-                emitted.append(token);
+                // The transcript is cleaned after the turn, but the client reads the
+                // text as it streams: without this it saw "[GOAL_DONE]" as the last line
+                // of every finished answer.
+                pending.append(GoalCompletion.stripMarkers(pending + token));
+                int held = GoalCompletion.pendingMarkerLength(pending.toString());
+                int visibleLength = pending.length() - held;
+                if (visibleLength > 0) {
+                    String visible = pending.substring(0, visibleLength);
+                    outputEmitted.set(true);
+                    sink.next(new StreamEvent(StreamEvent.Type.TOKEN, visible));
+                    emitted.append(visible);
+                    pending.delete(0, visibleLength);
+                }
             }
-            Object thought = chunk.getResult().getMetadata().get("reasoningContent");
+            // Spring AI 2.1 streams reasoning as a partial ReasoningPart on the chunk:
+            // text() is the raw reasoning delta (response.reasoning_text.delta — the
+            // channel reasoning models behind an OpenAI-compatible gateway use) and
+            // summary() the summary delta. Only summary deltas are also mirrored into
+            // the "reasoningContent" metadata, so reading that key alone never saw the
+            // raw channel and REASONING events stayed at 0. Complete parts are skipped:
+            // the terminal chunk carries them, already streamed, with empty deltas.
+            boolean reasoningFromParts = false;
+            for (ReasoningPart part : output.getReasoning()) {
+                if (!StreamingParts.isPartial(part)) continue;
+                String delta = part.text();
+                if (delta == null || delta.isEmpty()) delta = part.summary();
+                if (delta == null || delta.isEmpty()) continue;
+                outputEmitted.set(true);
+                sink.next(new StreamEvent(StreamEvent.Type.REASONING, delta));
+                reasoning.append(delta);
+                reasoningFromParts = true;
+            }
+            Object thought = reasoningFromParts ? null
+                    : chunk.getResult().getMetadata().get("reasoningContent");
             if (thought instanceof String value && !value.isEmpty()) {
                 String delta = value.startsWith(reasoning.toString())
                         ? value.substring(reasoning.length()) : value;
@@ -520,9 +592,17 @@ public final class AgentLoop {
         ChatResponse response = full.get();
         if (response != null && response.getResult() != null) {
             String finalText = response.getResult().getOutput().getText();
-            if (finalText != null && finalText.startsWith(emitted.toString())
-                    && finalText.length() > emitted.length()) {
-                sink.next(new StreamEvent(StreamEvent.Type.TOKEN, finalText.substring(emitted.length())));
+            if (finalText != null) {
+                // What the client should have seen in total, minus what it already got.
+                String visible = GoalCompletion.strip(finalText);
+                String remainder = visible.startsWith(emitted.toString())
+                        ? visible.substring(emitted.length())
+                        // The newline collapse made the visible text diverge from the
+                        // streamed one; flush what was held rather than drop it.
+                        : pending.toString();
+                if (!remainder.isEmpty()) {
+                    sink.next(new StreamEvent(StreamEvent.Type.TOKEN, remainder));
+                }
             }
         }
         return response;
@@ -563,6 +643,38 @@ public final class AgentLoop {
             parts.add(org.springframework.ai.chat.messages.part.TextPart.of(visibleText));
         }
         return AssistantMessage.builder().parts(parts).build();
+    }
+
+    /** GA finish-reason classification; UNSPECIFIED when the gateway reported none. */
+    private static FinishReasonCategory finishCategory(ChatResponse response) {
+        var metadata = response.getResult().getMetadata();
+        if (metadata == null) return FinishReasonCategory.UNSPECIFIED;
+        try {
+            FinishReasonCategory category = metadata.getFinishReasonCategory();
+            return category == null ? FinishReasonCategory.UNSPECIFIED : category;
+        } catch (RuntimeException e) {
+            return FinishReasonCategory.UNSPECIFIED;
+        }
+    }
+
+    /**
+     * What to tell the user when the model stopped for a reason other than finishing.
+     *
+     * <p>Without the classification a truncated or filtered reply read exactly like a
+     * finished one: the text simply stopped. The notice goes to the stream only, never
+     * to the transcript, so it is not replayed to the model on the next turn.</p>
+     *
+     * @return the notice, or {@code null} when the reply completed normally.
+     */
+    private static String finishNotice(FinishReasonCategory finish, boolean blank) {
+        return switch (finish) {
+            case TRUNCATED -> blank
+                    ? "\n\n[输出在生成正文前就被截断：已达到最大输出 token 上限。"
+                      + "可调大最大输出 token 或降低 reasoning effort 后重试]"
+                    : "\n\n[输出因达到最大输出 token 上限被截断，以上不是完整回答]";
+            case FILTERED -> "\n\n[输出被模型内容过滤中断，以上不是完整回答]";
+            default -> blank ? "\n\n[模型返回了空内容，本次没有可展示的回答]" : null;
+        };
     }
 
     private boolean isBadRequest(Throwable error) {
@@ -629,8 +741,34 @@ public final class AgentLoop {
         return "{}";
     }
 
+    /**
+     * Hands the running session's id to tools that need it. The Session API's
+     * {@code conversation_search} reads it from here: it searches the log of the
+     * session that is calling, so a subagent recalls its own conversation, not the
+     * parent's.
+     */
+    private static ToolContext toolContext() {
+        String sessionId = ExecutionContext.sessionId();
+        return new ToolContext(sessionId == null ? Map.of()
+                : Map.of(SessionRecallTools.SESSION_ID_CONTEXT_KEY, sessionId));
+    }
+
+    /**
+     * Checkpoint: append the messages not yet in the log, then make the in-memory
+     * transcript match the durable one.
+     *
+     * <p>What is durable is decided here, as it always was: nudges to the model
+     * ({@code [系统提示]}) and screenshot-bearing user turns are working context, not
+     * conversation, and tool results are stored truncated. A message is appended once,
+     * the first time this runs after the loop created it; the Session API's log is
+     * append-only, so there is no later rewrite to correct a mistake. Hence the
+     * identity check on {@link Session#isLogged}: the loop removes and re-adds
+     * screenshots between checkpoints, and a position-based count would be off by
+     * as many as were removed and silently skip the next real message.</p>
+     */
     private void persist(Session session, List<Message> messages) {
         List<Message> history = new ArrayList<>();
+        List<SessionEvent> fresh = new ArrayList<>();
         for (int i = 1; i < messages.size(); i++) {
             Message message = messages.get(i);
             if (message instanceof UserMessage user
@@ -643,7 +781,12 @@ public final class AgentLoop {
             } else {
                 history.add(message);
             }
+            if (!session.isLogged(message)) {
+                fresh.add(SessionEvent.builder().sessionId(session.getId()).message(history.get(history.size() - 1)).build());
+                session.markLogged(message);
+            }
         }
+        sessionStore.append(session.getId(), fresh);
         session.replaceHistory(history);
         sessionStore.save(session);
     }
@@ -690,7 +833,7 @@ public final class AgentLoop {
             return "Error: approval " + decision.name().toLowerCase() + " for " + name;
         }
         try {
-            return ExecutionContext.withApprovalBypass(() -> callback.call(repairArguments(rawArguments)));
+            return ExecutionContext.withApprovalBypass(() -> callback.call(repairArguments(rawArguments), toolContext()));
         } catch (Exception retryError) {
             return "Error executing " + name + ": " + retryError.getMessage();
         }

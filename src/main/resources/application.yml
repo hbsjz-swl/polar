@@ -43,6 +43,13 @@ dlc:
   # 官方 OpenAI 网关（store=false 按值重放）请保持 auto 或设 never。
   responses:
     replay-tool-call-id: ${DLC_RESPONSES_REPLAY_TOOL_CALL_ID:auto}
+  # 记忆整理（AutoDream）：距上次整理超过 after-hours 小时、且完成 after-sessions 个回合后，
+  # 在回合结束后台回看记忆库并去重/合并/清理。auto-apply 直接应用；propose 只生成整理稿。
+  dream:
+    enabled: ${DLC_DREAM_ENABLED:true}
+    mode: ${DLC_DREAM_MODE:auto-apply}
+    after-hours: ${DLC_DREAM_AFTER_HOURS:24}
+    after-sessions: ${DLC_DREAM_AFTER_SESSIONS:10}
   channels:
     wecom:
       enabled: ${DLC_WECOM_ENABLED:true}

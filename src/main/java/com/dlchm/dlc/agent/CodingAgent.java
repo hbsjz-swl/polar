@@ -4,7 +4,7 @@ import com.dlchm.dlc.config.DlcProperties;
 import com.dlchm.dlc.sandbox.SandboxPathResolver;
 import com.dlchm.dlc.session.Session;
 import com.dlchm.dlc.session.MarkdownSessionStore;
-import com.dlchm.dlc.tools.MemoryTool;
+import com.dlchm.dlc.tools.DlcMemoryTools;
 import java.time.Duration;
 import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
 import org.springframework.ai.openai.responses.OpenAiResponsesChatOptions;
@@ -17,26 +17,34 @@ import reactor.core.scheduler.Schedulers;
 /** Public facade shared by CLI, REST, WebSocket and WeCom channels. */
 @Component
 public class CodingAgent {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CodingAgent.class);
+
     private final AgentLoop loop;
     private final DlcProperties properties;
     private final AgnesRequestRateLimiter rateLimiter;
     private final ApprovalManager approvalManager;
+    private final MemoryDreamer dreamer;
     private volatile OpenAiResponsesChatModel model;
     private volatile String baseUrl;
     private volatile String apiKey;
     private volatile String modelName;
 
     public CodingAgent(ToolCallbackProvider toolCallbacks, SandboxPathResolver pathResolver,
-                       MemoryTool memoryTool, DlcProperties properties, String systemPromptTemplate,
+                       DlcMemoryTools memoryTool, DlcProperties properties, String systemPromptTemplate,
                        ApprovalManager approvalManager, MarkdownSessionStore sessionStore,
+                       org.springframework.ai.session.SessionService sessionService,
+                       AgnesRequestRateLimiter rateLimiter,
+                       org.springframework.beans.factory.ObjectProvider<MemoryDreamer> dreamProvider,
                        @Value("${spring.ai.openai.responses.base-url}") String baseUrl,
                        @Value("${spring.ai.openai.api-key}") String apiKey,
                        @Value("${spring.ai.openai.responses.model}") String modelName) {
-        this.rateLimiter = new AgnesRequestRateLimiter();
+        this.rateLimiter = rateLimiter;
         this.approvalManager = approvalManager;
         this.loop = new AgentLoop(toolCallbacks, pathResolver, memoryTool, properties,
-                systemPromptTemplate, rateLimiter, approvalManager, sessionStore);
+                systemPromptTemplate, rateLimiter, approvalManager, sessionStore, sessionService);
         this.properties = properties;
+        // Resolved lazily: the dreamer needs the current model from this agent.
+        this.dreamer = dreamProvider.getObject();
         this.baseUrl = baseUrl;
         this.apiKey = apiKey;
         this.modelName = modelName;
@@ -52,6 +60,15 @@ public class CodingAgent {
         if (key != null && !key.isBlank()) apiKey = key;
         if (name != null && !name.isBlank()) modelName = name;
         model = buildModel();
+    }
+
+    /** The model in use right now; replaced whenever {@code /config} changes the connection. */
+    public OpenAiResponsesChatModel currentModel() {
+        return model;
+    }
+
+    public MemoryDreamer dreamer() {
+        return dreamer;
     }
 
     public void reloadAgentMd() {
@@ -92,6 +109,13 @@ public class CodingAgent {
                             sink.next(new StreamEvent(StreamEvent.Type.TURN_COMPLETED, "{}"));
                         }
                         if (!sink.isCancelled()) sink.complete();
+                        // Memory consolidation counts user turns; it starts its own
+                        // model requests, so it is queued only once the turn is over.
+                        try {
+                            dreamer.onTurnCompleted(session, subagentDepth);
+                        } catch (RuntimeException e) {
+                            log.warn("Memory consolidation not scheduled: {}", e.getClass().getSimpleName());
+                        }
                     } catch (Throwable e) {
                         if (!sink.isCancelled()) {
                             sink.next(new StreamEvent(StreamEvent.Type.TURN_FAILED,

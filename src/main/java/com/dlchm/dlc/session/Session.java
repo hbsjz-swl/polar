@@ -2,7 +2,10 @@ package com.dlchm.dlc.session;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
@@ -21,14 +24,26 @@ import org.springframework.ai.chat.messages.part.UnknownPart;
  * cheap while allowing a process restart to restore the transcript.
  */
 public class Session {
-    private static final int MAX_MESSAGES = 60;
-    private static final int MAX_HISTORY_CHARS = 160_000;
+    /**
+     * Safety valves only. The 60-message limit used to sit here silently dropped the
+     * start of a long task: one turn can hold dozens of tool exchanges, so a single
+     * browser task ran past it and lost its own request. The context window is
+     * managed by turn-boundary compaction now; these bounds only stop a runaway.
+     */
+    private static final int MAX_MESSAGES = 2_000;
+    private static final int MAX_HISTORY_CHARS = 2_000_000;
 
     private final String id;
     private final String channelType;
     private final String userId;
     private final List<Message> history = new ArrayList<>();
     private final TaskState taskState = new TaskState();
+    /**
+     * The messages already in the durable log, by identity. The loop appends to its
+     * working list and filters some entries out of the transcript, so a count would
+     * drift as soon as one of those is removed; "this very object was written" does not.
+     */
+    private final Set<Message> logged = Collections.newSetFromMap(new IdentityHashMap<>());
     private final Instant createdAt;
     private volatile Instant lastActiveAt;
 
@@ -66,8 +81,23 @@ public class Session {
     public synchronized void replaceHistory(List<Message> messages) {
         history.clear();
         history.addAll(messages);
+        // The transcript is only ever replaced with what the log already holds: it was
+        // loaded from the log, or just appended to it. Objects that were logged before
+        // stay logged — the loop keeps working with the originals after their truncated
+        // copies were stored, and those must not be appended a second time.
+        logged.addAll(messages);
         trimHistory();
         touch();
+    }
+
+    /** Whether this very message object has been written to the durable log. */
+    public synchronized boolean isLogged(Message message) {
+        return logged.contains(message);
+    }
+
+    /** Records that a message object is now in the durable log. */
+    public synchronized void markLogged(Message message) {
+        logged.add(message);
     }
 
     private void trimHistory() {
@@ -115,6 +145,7 @@ public class Session {
 
     public synchronized void clearHistory() {
         history.clear();
+        logged.clear();
         taskState.reset();
         touch();
     }

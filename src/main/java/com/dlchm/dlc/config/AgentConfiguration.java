@@ -9,7 +9,7 @@ import com.dlchm.dlc.tools.EditFileTool;
 import com.dlchm.dlc.tools.GlobSearchTool;
 import com.dlchm.dlc.tools.GrepSearchTool;
 import com.dlchm.dlc.tools.ReadFileTool;
-import com.dlchm.dlc.tools.MemoryTool;
+import com.dlchm.dlc.tools.DlcMemoryTools;
 import com.dlchm.dlc.tools.SkillsTool;
 import com.dlchm.dlc.tools.ToolOutputTruncator;
 import com.dlchm.dlc.tools.BrowserTool;
@@ -18,6 +18,7 @@ import com.dlchm.dlc.tools.SubagentTool;
 import com.dlchm.dlc.tools.DlcSubagentDefinition;
 import com.dlchm.dlc.tools.DlcSubagentResolver;
 import com.dlchm.dlc.agent.SubagentManager;
+import com.dlchm.dlc.agent.AgnesRequestRateLimiter;
 import com.dlchm.dlc.agent.ContextPropagatingTaskRepository;
 import com.dlchm.dlc.session.MarkdownSessionStore;
 import com.dlchm.dlc.agent.ApprovalManager;
@@ -27,6 +28,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import org.springaicommunity.agent.common.task.subagent.SubagentExecutor;
@@ -36,6 +38,9 @@ import org.springaicommunity.agent.common.task.subagent.TaskCall;
 import org.springaicommunity.agent.tools.task.TaskOutputTool;
 import org.springaicommunity.agent.tools.task.TaskTool;
 import org.springaicommunity.agent.tools.task.repository.TaskRepository;
+import org.springframework.ai.session.SessionService;
+import org.springframework.ai.session.DefaultSessionService;
+import org.springframework.ai.session.tool.SessionRecallTools;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.ai.tool.method.MethodToolCallbackProvider;
@@ -63,6 +68,29 @@ public class AgentConfiguration {
     @Bean
     public MarkdownSessionStore markdownSessionStore(SandboxPathResolver pathResolver) {
         return new MarkdownSessionStore(pathResolver);
+    }
+
+    /**
+     * One limiter for the process: the loop's model requests and the background
+     * memory consolidation share the same gateway budget.
+     */
+    @Bean
+    public AgnesRequestRateLimiter agnesRequestRateLimiter() {
+        return new AgnesRequestRateLimiter();
+    }
+
+    /**
+     * The Session API over the Markdown store: append-only log, turn-boundary
+     * compaction, keyword recall. Driven by the hand-written loop, so no advisor or
+     * auto-configuration is involved; the service is what {@code compact()} and
+     * {@code getActiveMessages()} come from.
+     */
+    @Bean
+    public SessionService sessionService(MarkdownSessionStore store) {
+        return DefaultSessionService.builder()
+                .sessionRepository(store)
+                .defaultTimeToLive(Duration.ofDays(3650))
+                .build();
     }
 
     @Bean
@@ -130,8 +158,8 @@ public class AgentConfiguration {
     }
 
     @Bean
-    public MemoryTool memoryTool(SandboxPathResolver pathResolver) {
-        return new MemoryTool(pathResolver.getWorkspaceRoot());
+    public DlcMemoryTools memoryTool(SandboxPathResolver pathResolver) {
+        return new DlcMemoryTools(pathResolver.getWorkspaceRoot());
     }
 
     @Bean
@@ -147,12 +175,13 @@ public class AgentConfiguration {
             ToolOutputTruncator truncator,
             DlcProperties props,
             SkillsTool skillsTool,
-            MemoryTool memoryTool,
+            DlcMemoryTools memoryTool,
             BrowserTool browserTool,
             ApprovalManager approvalManager,
             SubagentManager subagentManager,
             @Qualifier("dlcTaskTool") ToolCallback taskTool,
-            @Qualifier("dlcTaskOutputTool") ToolCallback taskOutputTool) {
+            @Qualifier("dlcTaskOutputTool") ToolCallback taskOutputTool,
+            SessionService sessionService) {
         List<Object> tools = new ArrayList<>();
         tools.add(new ReadFileTool(pathResolver, truncator));
         tools.add(new WriteFileTool(pathResolver, props));
@@ -162,6 +191,9 @@ public class AgentConfiguration {
         tools.add(new BashExecuteTool(pathResolver, bashSandbox, truncator, props, approvalManager));
         tools.add(memoryTool);
         tools.add(browserTool);
+        // Recall over the whole session log, covered turns included. The loop hands
+        // the running session's id over through the tool context.
+        tools.add(SessionRecallTools.builder(sessionService).build());
         // Always registered: the callback list is built once at startup, so
         // gating registration on the switch would make `enabled` a boot-time
         // only setting. SubagentManager refuses the call instead, which is

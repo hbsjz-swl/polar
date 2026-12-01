@@ -58,7 +58,7 @@ public class DlcCli {
     private final SandboxPathResolver pathResolver;
     private final ToolCallbackProvider toolCallbackProvider;
     private final SessionManager sessionManager;
-    private final com.dlchm.dlc.tools.MemoryTool memoryTool;
+    private final com.dlchm.dlc.tools.DlcMemoryTools memoryTool;
     private final ApprovalManager approvalManager;
     private final SubagentManager subagentManager;
     private final com.dlchm.dlc.config.DlcProperties properties;
@@ -113,7 +113,7 @@ public class DlcCli {
 
     public DlcCli(CodingAgent agent, SandboxPathResolver pathResolver,
                   ToolCallbackProvider toolCallbackProvider, SessionManager sessionManager,
-                  com.dlchm.dlc.tools.MemoryTool memoryTool, ApprovalManager approvalManager,
+                  com.dlchm.dlc.tools.DlcMemoryTools memoryTool, ApprovalManager approvalManager,
                   SubagentManager subagentManager,
                   com.dlchm.dlc.config.DlcProperties properties) {
         this.agent = agent;
@@ -265,6 +265,13 @@ public class DlcCli {
                 }
                 if ("/forget".equalsIgnoreCase(trimmed)) {
                     System.out.println(ANSI_YELLOW + memoryTool.clearAll() + ANSI_RESET);
+                    continue;
+                }
+                if ("/dream".equalsIgnoreCase(trimmed)) {
+                    System.out.println(ANSI_CYAN + "整理记忆中（去重、合并、清理过时条目）..." + ANSI_RESET);
+                    for (String line : agent.dreamer().dreamNow(session.getUserId())) {
+                        System.out.println(ANSI_DIM + line + ANSI_RESET);
+                    }
                     continue;
                 }
 

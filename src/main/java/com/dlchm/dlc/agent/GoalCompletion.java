@@ -62,7 +62,36 @@ public final class GoalCompletion {
      */
     public static String strip(String text) {
         if (text == null) return null;
-        return text.replace(DONE, "").replace(BLOCKED, "").replaceAll("\\n{3,}", "\n\n");
+        return stripMarkers(text).replaceAll("\\n{3,}", "\n\n");
+    }
+
+    /** Removes the markers and changes nothing else; {@link #strip} adds the newline collapse. */
+    public static String stripMarkers(String text) {
+        if (text == null) return null;
+        return text.replace(DONE, "").replace(BLOCKED, "");
+    }
+
+    /**
+     * Length of the longest suffix of {@code text} that is a proper prefix of a marker,
+     * or 0 when no marker can be forming.
+     *
+     * <p>A marker split across stream chunks ({"\n[", "GOAL_", "DONE]"}) is only
+     * recognisable once complete, so the streamer holds this much back until the next
+     * token decides: either it grows into a marker and is dropped, or it is ordinary
+     * text (like {@code [GOAL_X]}) and is released as is.</p>
+     */
+    public static int pendingMarkerLength(String text) {
+        if (text == null || text.isEmpty()) return 0;
+        int held = 0;
+        for (String marker : new String[] {DONE, BLOCKED}) {
+            for (int k = Math.min(marker.length() - 1, text.length()); k > held; k--) {
+                if (text.endsWith(marker.substring(0, k))) {
+                    held = k;
+                    break;
+                }
+            }
+        }
+        return held;
     }
 
     /**

@@ -26,3 +26,9 @@ __pycache__/
 
 # Claude Code
 .claude/
+
+# Local tool data / scratch probes
+.workbuddy/
+tmp-pw/
+.pw_*/
+.tperm/

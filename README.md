@@ -18,7 +18,7 @@
 - 目标驱动循环：每轮重注入原始目标与成功判定契约，剩余预算实时可见
 - `polar exec --jsonl` 无交互执行模式
 - 有界的子 Agent 委派（独立会话、超时、取消）
-- 使用 Spring AI 2.1.0-RC1 的 OpenAI Responses API；服务端需要提供 `/v1/responses`
+- 使用 Spring AI 2.1.0 GA 的 OpenAI Responses API；服务端需要提供 `/v1/responses`
 - 支持 Responses API 工具调用、流式推理以及可复用的专家子 Agent
 - 首次启动交互式配置，无需手动编辑配置文件
 
@@ -434,6 +434,31 @@ Responses 的 `input_text` + `input_image` content 数组。部分兼容网关�
 
 内存 transcript 与 `.dlc/sessions/*.md` 都不改；要彻底不生成截图仍用现有的
 `DLC_VISION=false`（`/config` 里的 `vision-enabled`）。
+
+### Spring AI 2.1 适配
+
+版本号之外，循环接上了 2.1 GA 的三处框架能力，均只影响流式输出，不改 transcript 和会话文件：
+
+- **Message Parts 流式 reasoning**：Spring AI 2.1 把 `response.reasoning_text.delta` 发成 chunk 上的
+  partial `ReasoningPart`（`text()` 是增量），只有 summary 增量才写 `reasoningContent` metadata。循环
+  之前只读 metadata，所以 `REASONING` 事件恒为 0；现在直接消费 `ReasoningPart`（跳过 terminal chunk
+  里的 complete part，避免重复），metadata 路径保留为兜底。
+- **`FinishReasonCategory`**：Responses mapper 把 `incomplete_details.reason` 映射成
+  `LENGTH` / `CONTENT_FILTER`，循环据此区分「说完了」和「被截断 / 被过滤」：
+  - 无正文、无工具调用的回复不再静默 `TURN_COMPLETED`，先补问一次；仍为空则给用户明确提示。
+  - `TRUNCATED`（最大输出 token 用尽，含 reasoning 吃光预算、正文为空的情况）和 `FILTERED`
+    不重试，原因不会被同一个请求改变，直接在输出末尾提示。
+
+  提示只进事件流，不进 transcript，下一轮不会回放给模型。
+- **协议标记不再泄漏**：`[GOAL_DONE]` / `[GOAL_BLOCKED]` 可能跨 chunk 到达，流式层对
+  "可能是标记前缀"的尾部（如 `\n[`、`[GOAL_B`）暂缓下发，下一 token 判定后再决定丢弃或放出；
+  最终回复按同一规则补齐余量。客户端因此不会再在答案末尾看到 `[GOAL_DONE]`。
+
+其余 2.1 变更对本项目不适用或无需改动：项目不使用 `ChatMemory`（会话是自有的 Markdown store，
+且已持久化 `OpaquePayload` / `ReasoningPart`，加密推理回放不受影响）、不使用 MCP；工具调用限制
+（每工具 40 / 每轮 150，`spring.ai.tools.limits.*`）与 `requiresConfirmation` 只作用于
+`DefaultToolCallingManager` 的内部执行，而循环是显式驱动 `stream()` 并自己派发工具，受
+`TurnGuard` 的 `dlc.turn-max-tool-calls`（默认 0 = 不限）约束。
 
 ### HTTP / WebSocket
 

@@ -15,13 +15,15 @@ Working directory: {working_dir}{platform}
 6. **bash_execute** - Execute a shell command with timeout, in the platform's shell (see Platform above).
 7. **list_skills** - List all available skills (from SkillsJars). Only present if skills are installed.
 8. **use_skill** - Load a skill's full instructions by name. Read the skill before following its steps.
-9. **memory_save** - Save important information to memory for future sessions.
-10. **memory_read** - Read current memories.
-11. **memory_delete** - Remove outdated or incorrect memories.
-12. **memory_clear** - Clear all memories (global/project/all).
-13. **delegate_task** - Delegate a self-contained task to a subagent with its own context. Include everything it needs; it sees nothing from this conversation.
-14. **Task** - Delegate a self-contained task to one of the named specialist agents listed in the tool description.
-15. **TaskOutput** - Check or retrieve a background Task result by its task ID.
+9. **memory_view** - Read the memory index (MEMORY.md) or a memory file, for a scope (project/global).
+10. **memory_create** - Create a memory file (step 1 of saving; step 2 is adding its index line).
+11. **memory_str_replace** - Update or correct a memory, or edit the index.
+12. **memory_insert** - Append a line to the memory index.
+13. **memory_delete** - Delete one memory file by path.
+14. **memory_rename** - Rename or move a memory file.
+15. **delegate_task** - Delegate a self-contained task to a subagent with its own context. Include everything it needs; it sees nothing from this conversation.
+16. **Task** - Delegate a self-contained task to one of the named specialist agents listed in the tool description.
+17. **TaskOutput** - Check or retrieve a background Task result by its task ID.
 16. **browser_start** - Start Chrome with remote debugging or connect to an existing one.
 17. **browser_view** - Analyze the current browser page structure, returns elements with CSS selectors.
 18. **browser_action** - Perform actions on the browser page (goto, click, fill, select, scroll, press, etc.).
@@ -40,18 +42,6 @@ If a `glob_search`/`read_file` call comes back with `Path traversal blocked`, th
 
 If skills are available, call `list_skills` to discover them when the user's request might match a skill.
 When using a skill, call `use_skill` to load its instructions, then follow them step by step.
-
-## Memory
-
-You have persistent memory across sessions. Memories from previous sessions are loaded below (if any).
-
-**When to save (use `memory_save`):**
-- User explicitly asks you to remember something
-- You discover a key project convention worth remembering
-- User corrects you — save the correction
-- You solve a tricky problem — save the solution approach
-
-**Scope:** `global` (all projects) or `project` (current project only).
 
 ## Browser Automation
 
