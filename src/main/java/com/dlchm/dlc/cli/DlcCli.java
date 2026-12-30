@@ -73,6 +73,7 @@ public class DlcCli {
      * turns steering off rather than failing the turn.</p>
      */
     private volatile Terminal terminal;
+    private String desktopHandoff;
 
     /**
      * Cap a console line without dropping the end of it.
@@ -150,10 +151,9 @@ public class DlcCli {
             } catch (Exception ignored) {}
             System.out.println(ANSI_DIM + "Type your request. /quit to exit, /clear to clear, /sessions to list, /resume <id> to resume, /fork to branch, /forget to clear memory, /sub <task> to delegate to a subagent, /config to reconfigure." + ANSI_RESET);
             System.out.println(ANSI_DIM + "/computer <任务> 桌面操作，/computer voice 语音输入，/computer permissions 查看授权。" + ANSI_RESET);
-            System.out.println(ANSI_DIM + "While a task runs: press ESC to stop it, or type a message and press Enter to queue it for the next turn." + ANSI_RESET);
+            System.out.println(ANSI_DIM + "While a task runs: press ESC to stop it, or type a message and press Enter to steer the running task." + ANSI_RESET);
             System.out.println();
 
-            String lastDesktop = null;
             while (true) {
                 String input;
                 try {
@@ -164,8 +164,8 @@ public class DlcCli {
 
                 if (input == null || input.isBlank()) continue;
                 String trimmed = input.trim();
-                String previousDesktop = lastDesktop;
-                lastDesktop = null;
+                String previousDesktop = desktopHandoff;
+                desktopHandoff = null;
 
                 if ("/quit".equalsIgnoreCase(trimmed) || "/exit".equalsIgnoreCase(trimmed)) {
                     System.out.println(ANSI_DIM + "Goodbye!" + ANSI_RESET);
@@ -280,23 +280,14 @@ public class DlcCli {
                 }
 
                 if (trimmed.equals("/computer") || trimmed.startsWith("/computer ")) {
-                    computer(trimmed.substring(9).trim(), reader);
+                    String task = trimmed.substring(9).trim();
+                    computer(DesktopRequest.prompt(task, previousDesktop), reader);
                     continue;
                 }
                 if (System.console() != null && System.getenv("SSH_CONNECTION") == null
                         && System.getenv("SSH_TTY") == null && DesktopRequest.suggests(trimmed, previousDesktop != null)) {
-                    String choice;
-                    try {
-                        choice = reader.readLine("使用桌面模式查看窗口并操作键鼠？已授权应用可自动操作，截图可能发给模型。[y 切换 / n 普通对话 / 回车取消] ");
-                    } catch (UserInterruptException | EndOfFileException interrupted) {
-                        continue;
-                    }
-                    if ("y".equalsIgnoreCase(choice) || "yes".equalsIgnoreCase(choice)) {
-                        computer(DesktopRequest.prompt(trimmed, previousDesktop), reader);
-                        lastDesktop = trimmed;
-                        continue;
-                    }
-                    if (!"n".equalsIgnoreCase(choice)) continue;
+                    computer(DesktopRequest.prompt(trimmed, previousDesktop), reader);
+                    continue;
                 }
                 processMessage(session, trimmed, reader);
             }
@@ -331,9 +322,10 @@ public class DlcCli {
             if (endpoint.getHost() == null || endpoint.getScheme() == null) throw new IllegalStateException("模型服务地址无效");
             String host = endpoint.getScheme() + "://" + endpoint.getHost()
                     + (endpoint.getPort() < 0 ? "" : ":" + endpoint.getPort());
-            System.out.println("桌面任务 · 模型服务 " + host + "，已授权应用可自动操作。双击 Esc 停止。");
+            System.out.println("桌面任务 · 模型服务 " + host + "，已授权应用可自动操作。切回终端输入补充指令并回车，双击 Esc 停止。");
             try (ComputerTurn turn = ComputerTurn.start(host)) {
                 processMessage(turn, prompt, reader);
+                if (!turn.handoff().isBlank()) desktopHandoff = turn.handoff();
                 if (turn.stopped()) System.out.println("桌面控制已停止。" + turn.stopReason());
             }
         } catch (Exception | LinkageError e) {
@@ -349,15 +341,12 @@ public class DlcCli {
         TurnDisplay display = new TurnDisplay(System.out, ANSI_CYAN + "polar> " + ANSI_RESET);
         String[] usageInfo = {null};
 
-        // Reads the keyboard while the turn runs: ESC stops it, and anything typed
-        // plus Enter is queued as the next message. Started before the subscription so
-        // a keystroke during the very first token is not missed.
-        TurnInputWatcher watcher = terminal == null || session instanceof ComputerTurn ? null : new TurnInputWatcher(terminal);
+        TurnInputWatcher watcher = terminal == null ? null : new TurnInputWatcher(terminal);
         if (watcher != null) watcher.start();
         Disposable[] subscription = {null};
 
         try {
-        subscription[0] = agent.stream(session, userMessage)
+        subscription[0] = agent.streamInteractive(session, userMessage, watcher == null ? null : watcher.updates())
                 .subscribe(
                         event -> {
                             if (event.type() == StreamEvent.Type.TURN_STARTED
@@ -371,7 +360,12 @@ public class DlcCli {
                                 return;
                             }
                             if (event.type() == StreamEvent.Type.APPROVAL_REQUIRED) {
-                                handleApproval(event.data(), reader);
+                                if (watcher != null) watcher.stop();
+                                try {
+                                    handleApproval(event.data(), reader);
+                                } finally {
+                                    if (watcher != null) watcher.start();
+                                }
                             } else if (event.type() == StreamEvent.Type.TOOL_CALL_STARTED) {
                                 System.out.println("\n" + ANSI_DIM + "[tool] " + TurnDisplay.plain(event.data()) + ANSI_RESET);
                             } else if (event.type() == StreamEvent.Type.TOOL_OUTPUT) {
@@ -433,13 +427,10 @@ public class DlcCli {
             if (session instanceof ComputerTurn && subscription[0] != null) subscription[0].dispose();
         }
 
-        // Anything typed while the turn ran is fed back in, so a constraint added
-        // mid-flight ("只要高铁") is applied to the next turn instead of being lost.
-        if (watcher != null) {
-            for (String queued : watcher.drainPending()) {
-                System.out.println(ANSI_DIM + "正在处理排队的消息…" + ANSI_RESET);
-                processMessage(session, queued, reader);
-            }
+        // A line submitted after the last model response may race completion.
+        if (watcher != null && !watcher.isCancelled() && !(session instanceof ComputerTurn c && c.stopped())) {
+            var late = watcher.drainPending();
+            if (!late.isEmpty()) processMessage(session, String.join("\n", late), reader);
         }
     }
 

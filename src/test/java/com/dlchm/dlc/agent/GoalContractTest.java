@@ -25,6 +25,14 @@ class GoalContractTest {
                 "facts must come from tool evidence, which is the AnswerGate's job too");
     }
 
+    @Test void latestIntentControlsThePlanAndCompletion() {
+        var rendered = new GoalContract("不要发，只读消息", 10).render();
+        assertTrue(rendered.contains("最新要求优先"));
+        assertTrue(rendered.contains("舍弃冲突计划和旧授权"));
+        assertTrue(rendered.contains("只问进度"));
+        assertTrue(rendered.contains("禁止重复执行"));
+    }
+
     @Test void budgetBlockReportsLiveRoundAndToolCounts() {
         String rendered = new GoalContract(GOAL, 30).render(7, 12);
         assertTrue(rendered.contains("本次最多 30 轮"));
@@ -48,7 +56,7 @@ class GoalContractTest {
     @Test void injectionIsIdempotent() {
         GoalContract contract = new GoalContract(GOAL, 30);
         String once = contract.inject("SYSTEM PROMPT");
-        assertTrue(once.contains("不可变更的本轮目标"));
+        assertTrue(once.contains("动态任务目标"));
         assertEquals(once, contract.inject(once), "a second injection must add nothing");
         assertEquals(once, contract.inject(contract.inject(once)));
     }
@@ -58,7 +66,7 @@ class GoalContractTest {
         // No marker present, so the contract IS appended — that is the point.
         String injected = contract.inject("plain");
         assertTrue(injected.startsWith("plain"));
-        assertTrue(injected.contains("不可变更的本轮目标"));
+        assertTrue(injected.contains("动态任务目标"));
     }
 
     @Test void injectionToleratesNull() {

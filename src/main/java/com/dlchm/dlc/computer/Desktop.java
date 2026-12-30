@@ -36,6 +36,9 @@ interface Desktop extends AutoCloseable {
 
     record Launch(String target, java.nio.file.Path executable) {}
 
+    /** Return a PID only for a unique running application. Never expose the full list to the model. */
+    default long runningPid(String name) { return 0; }
+
     default Launch resolve(String name) {
         return new Launch(name, null);
     }

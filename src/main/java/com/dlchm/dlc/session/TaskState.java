@@ -171,6 +171,12 @@ public final class TaskState {
         lastObservedUrl = otherUrl;
     }
 
+    /** Steering keeps evidence from completed calls, even when the new wording is not a continuation. */
+    public synchronized void steer(String currentRequest) {
+        goal = limit(currentRequest.replaceAll("\\s+", " ").trim(), MAX_GOAL_CHARS);
+        intentStrict |= requiresVerifiedData(currentRequest);
+    }
+
     /**
      * Fold a new user message into the task. A bare continuation ("继续", "接着查")
      * keeps the current goal and the facts collected so far; anything else starts a

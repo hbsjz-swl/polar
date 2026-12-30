@@ -44,6 +44,7 @@ public class WeComChannel implements Channel {
     private final SessionManager sessionManager;
     private final DlcProperties.WeComConfig config;
     private final WeComApiClient apiClient;
+    private final WeComDesktop desktop;
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     private final ConcurrentHashMap<String, Session> userSessions = new ConcurrentHashMap<>();
@@ -56,6 +57,7 @@ public class WeComChannel implements Channel {
     });
 
     private volatile WebSocket webSocket;
+    private volatile String subscriptionId;
     private volatile ScheduledFuture<?> heartbeatTask;
 
     public WeComChannel(CodingAgent agent, SessionManager sessionManager, DlcProperties props) {
@@ -63,6 +65,7 @@ public class WeComChannel implements Channel {
         this.sessionManager = sessionManager;
         this.config = props.getChannels().getWecom();
         this.apiClient = new WeComApiClient(config.getCorpId(), config.getSecret());
+        this.desktop = WeComDesktop.local(config.getCorpId(), agent, this::sendStreamReply);
     }
 
     @Override
@@ -80,6 +83,7 @@ public class WeComChannel implements Channel {
         if (!running.compareAndSet(false, true)) return;
         log.info("WeCom channel starting (botId={}...)",
                 config.getCorpId().substring(0, Math.min(8, config.getCorpId().length())));
+        log.info("WeCom owner-only desktop routing enabled: {}", desktop.enabled());
         connect();
     }
 
@@ -87,6 +91,7 @@ public class WeComChannel implements Channel {
     public void stop() {
         if (!running.compareAndSet(true, false)) return;
         log.info("WeCom channel stopping...");
+        desktop.cancel();
         if (heartbeatTask != null) heartbeatTask.cancel(false);
         if (webSocket != null) webSocket.sendClose(WebSocket.NORMAL_CLOSURE, "shutdown");
         scheduler.shutdownNow();
@@ -103,6 +108,7 @@ public class WeComChannel implements Channel {
 
                 // 发送认证命令
                 String subscribeCmd = apiClient.buildSubscribeCommand();
+                subscriptionId = objectMapper.readTree(subscribeCmd).path("headers").path("req_id").asText();
                 webSocket.sendText(subscribeCmd, true);
                 log.info("WeCom subscribe command sent");
 
@@ -142,6 +148,11 @@ public class WeComChannel implements Channel {
             JsonNode frame = objectMapper.readTree(text);
             String cmd = frame.path("cmd").asText("");
 
+            String req = frame.path("headers").path("req_id").asText("");
+            if (cmd.isEmpty() && !req.isEmpty() && req.equals(subscriptionId)) {
+                handleSubscribeResponse(frame);
+                return;
+            }
             switch (cmd) {
                 case "aibot_subscribe" -> handleSubscribeResponse(frame);
                 case "aibot_msg_callback" -> handleMsgCallback(frame);
@@ -156,11 +167,12 @@ public class WeComChannel implements Channel {
     }
 
     private void handleSubscribeResponse(JsonNode frame) {
-        int errcode = frame.path("body").path("errcode").asInt(-1);
+        JsonNode response = frame.has("errcode") ? frame : frame.path("body");
+        int errcode = response.path("errcode").asInt(-1);
         if (errcode == 0) {
             log.info("WeCom authenticated successfully");
         } else {
-            String errmsg = frame.path("body").path("errmsg").asText("unknown");
+            String errmsg = response.path("errmsg").asText("unknown");
             log.error("WeCom authentication failed: {} ({})", errmsg, errcode);
         }
     }
@@ -205,7 +217,10 @@ public class WeComChannel implements Channel {
         if (content.isBlank()) return;
 
         String userId = body.path("from").path("userid").asText("unknown");
-        String chatId = body.path("chatid").asText("");
+        if (desktop.handle(body, reqId, content, () -> {
+            Disposable old = activeStreams.remove(userId);
+            if (old != null) old.dispose();
+        })) return;
         String chatType = body.path("chattype").asText("single");
 
         log.info("WeCom msg from {} ({}): {}", userId, chatType,
@@ -280,7 +295,7 @@ public class WeComChannel implements Channel {
             if (last) {
                 String text = buffer.toString();
                 buffer.setLength(0);
-                handleFrame(text);
+                if (running.get() && ws == webSocket) handleFrame(text);
             }
             ws.request(1);
             return null;
@@ -289,6 +304,7 @@ public class WeComChannel implements Channel {
         @Override
         public java.util.concurrent.CompletionStage<?> onClose(WebSocket ws,
                                                                  int statusCode, String reason) {
+            if (ws == webSocket) desktop.cancel();
             log.warn("WeCom WebSocket closed: {} {}", statusCode, reason);
             scheduleReconnect();
             return null;
@@ -296,6 +312,7 @@ public class WeComChannel implements Channel {
 
         @Override
         public void onError(WebSocket ws, Throwable error) {
+            if (ws == webSocket) desktop.cancel();
             log.error("WeCom WebSocket error: {}", error.getMessage());
             scheduleReconnect();
         }

@@ -179,6 +179,57 @@ class ComputerTurnTest {
     }
 
     @Test
+    void handoffKeepsInstructionsAndProgressWithoutWindowContents() {
+        try (var t = turn()) {
+            var result = new org.springframework.ai.chat.messages.ToolResponseMessage.ToolResponse(
+                    "id", "computer_action", "Executed 1/2. frame=7 private-window-text");
+            t.checkpoint(List.of(new org.springframework.ai.chat.messages.UserMessage("打开飞书"),
+                    org.springframework.ai.chat.messages.ToolResponseMessage.builder().responses(List.of(result)).build(),
+                    new org.springframework.ai.chat.messages.UserMessage("只读不发")));
+            assertTrue(t.handoff().contains("打开飞书"));
+            assertTrue(t.handoff().contains("只读不发"));
+            assertTrue(t.handoff().contains("Executed 1/2"));
+            assertFalse(t.handoff().contains("private-window-text"));
+            assertTrue(t.getHistory().isEmpty());
+        }
+    }
+
+    @Test
+    void activateLarkByNameResolvesOnlyTheMainApplication() throws Exception {
+        assertTrue(MacDesktop.matchesApplication("/Applications/Lark.app/Contents/MacOS/Feishu", "飞书"));
+        assertFalse(MacDesktop.matchesApplication("/Applications/Lark.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper", "飞书"));
+        assertFalse(MacDesktop.matchesApplication("/Applications/LarkTest.app/Contents/MacOS/Feishu", "飞书"));
+        Fake target = new Fake() {
+            public long runningPid(String name) { return name.equals("飞书") ? pid : 0; }
+        };
+        try (var turn = new ComputerTurn("localhost", target, target)) {
+            turn.window("activate", "飞书");
+            assertEquals(List.of("activate" + target.pid), target.events);
+            assertEquals(1, target.reviews);
+        }
+    }
+
+    @Test
+    void wecomOwnerUsesOnlyNamedTaskAppWithoutPanelOrSavedGrant() throws Exception {
+        var grants = org.mockito.Mockito.mock(AppGrants.class);
+        var app = new AppGrants.App("id", "https://example.test  /Applications/Lark.app/Contents/MacOS/Feishu");
+        org.mockito.Mockito.when(grants.process(io.pid)).thenReturn(app);
+        try (var turn = new ComputerTurn("localhost", io, io, grants)) {
+            turn.bindRemoteRequest("查看飞书最新消息");
+            assertTrue(view(turn).contains("frame=1"));
+            assertTrue(turn.action(1, List.of(click)).contains("Executed 1/1"));
+            assertEquals(1, io.clicks);
+            assertEquals(0, io.reviews);
+            assertTrue(turn.window("list", null).startsWith("Error:"));
+            io.pid++;
+            assertThrows(IllegalStateException.class, () -> view(turn));
+            assertEquals(0, io.reviews);
+            org.mockito.Mockito.verify(grants, org.mockito.Mockito.never()).remember(
+                    org.mockito.Mockito.any(), org.mockito.Mockito.any());
+        }
+    }
+
+    @Test
     void realSpringToolsCanObserveAndClick() throws Exception {
         try (var t = turn()) {
             Map<String, ToolCallback> tools = new HashMap<>();
@@ -263,6 +314,40 @@ class ComputerTurnTest {
                 () -> ComputerTurn.validate(f, Collections.nCopies(11, click)));
         assertThrows(IllegalArgumentException.class, () -> ComputerTurn.keys("CTRL+badkey"));
         assertEquals(3, ComputerTurn.keys("CMD+SHIFT+S").length);
+        assertArrayEquals(ComputerTurn.keys("ENTER"), ComputerTurn.keys("Return"));
+    }
+
+    @Test
+    void delayedMousePositionIsNotAUserTakeover() throws Exception {
+        Fake delayed = new Fake() {
+            int polls;
+            Point requested;
+            public void mouseMove(int x, int y) { requested = new Point(x, y); }
+            public Point pointer() {
+                if (requested != null && ++polls >= 5) pointer = requested;
+                return pointer;
+            }
+            public void mousePress(int mask) {
+                assertEquals(requested, pointer);
+                super.mousePress(mask);
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", delayed, delayed)) {
+            view(turn);
+            turn.action(1, List.of(click));
+            assertEquals(1, delayed.clicks);
+            assertFalse(turn.stopped());
+        }
+    }
+
+    @Test
+    void missedMoveNeverClicksAtOriginalPosition() throws Exception {
+        Fake stuck = new Fake() { public void mouseMove(int x, int y) {} };
+        try (var turn = new ComputerTurn("localhost", stuck, stuck)) {
+            view(turn);
+            assertThrows(IllegalStateException.class, () -> turn.action(1, List.of(click)));
+            assertEquals(0, stuck.clicks);
+        }
     }
 
     @Test

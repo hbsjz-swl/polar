@@ -159,8 +159,13 @@ public final class AgentLoop {
 
     public void run(Session session, String input, FluxSink<StreamEvent> sink,
                     OpenAiChatModel model, String roleInstruction) {
+        run(session, input, sink, model, roleInstruction, null);
+    }
+
+    void run(Session session, String input, FluxSink<StreamEvent> sink, OpenAiChatModel model,
+             String roleInstruction, java.util.Queue<String> updates) {
         try {
-            runInternal(session, input, sink, model, roleInstruction);
+            runInternal(session, input, sink, model, roleInstruction, updates);
         } finally {
             // The in-memory history is the last consistent checkpoint even if
             // the caller cancels while a model/tool request is in flight.
@@ -169,9 +174,10 @@ public final class AgentLoop {
     }
 
     private void runInternal(Session session, String input, FluxSink<StreamEvent> sink,
-                             OpenAiChatModel model, String roleInstruction) {
+                             OpenAiChatModel model, String roleInstruction, java.util.Queue<String> updates) {
         int depth = ExecutionContext.subagentDepth();
         ComputerTurn computer = session instanceof ComputerTurn turn ? turn : null;
+        if (computer != null && updates != null) computer.watchUpdates(() -> !updates.isEmpty());
         if (computer != null && depth != 0) throw new IllegalStateException("Desktop is local only");
         ToolCallback[] callbacks = computer == null
                 ? visibleTools(toolProvider.getToolCallbacks(), depth) : computer.tools();
@@ -200,8 +206,7 @@ public final class AgentLoop {
                 // rule that holds for every turn, not a restatement of this goal.
                 + GoalCompletion.instruction()
                 + "\n工作区中的 PNG、JPEG 截图直接用 read_file(filePath) 查看，无需启动浏览器或导航到 file://。"
-                + "桌面控制使用 /computer，禁止用 shell 绕过授权。\n"
-                + taskState.render();
+                + "桌面控制使用 /computer，禁止用 shell 绕过授权。\n";
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(system));
         messages.addAll(session.getHistory());
@@ -233,6 +238,24 @@ public final class AgentLoop {
                 properties.getTurnMaxToolCalls()).start();
         for (int step = 0; step < MAX_ITERATIONS; step++) {
             if (sink.isCancelled() || (computer != null && computer.stopped())) return;
+            if (updates != null && !updates.isEmpty()) {
+                String change;
+                while ((change = updates.poll()) != null) {
+                    change = limit(change, inputCap);
+                    if (computer != null) computer.followUp(change);
+                    messages.add(new UserMessage(change));
+                    input = limit(change + "\n——以下为更早的用户要求，仅保留与新指令兼容的部分——\n" + input, inputCap);
+                }
+                if (computer != null) {
+                    computer.invalidateObservation();
+                    messages.removeIf(m -> m instanceof UserMessage u && !u.getMedia().isEmpty());
+                    messages.add(new UserMessage("[系统提示] 用户已更新要求。旧画面失效，若仍需桌面操作，先激活目标窗口并重新观察，不要重复已执行的动作。"));
+                }
+                taskState.steer(input);
+                autoContinue = gateRedrive = emptyAnswers = 0;
+                sink.next(new StreamEvent(StreamEvent.Type.TOKEN, "\n[已更新当前任务]\n"));
+                persist(session, messages);
+            }
             String turnViolation = turnGuard.violation();
             if (turnViolation != null) {
                 // Not a failure: the turn is cut short by its own budget, so say so
@@ -259,7 +282,7 @@ public final class AgentLoop {
             // wholesale. Injecting once at the start loses the goal by iteration three,
             // which is when a long task starts drifting toward the last tool result.
             // `system` is the pristine template, so it never already carries the marker.
-            String systemWithGoal = system
+            String systemWithGoal = system + (computer == null ? taskState.render() : "")
                     + new GoalContract(input, MAX_ITERATIONS).render(step, turnGuard.toolCallsUsed());
             var options = model.getOptions().mutate()
                     .toolCallbacks(List.of(active)).build();
@@ -276,7 +299,8 @@ public final class AgentLoop {
             prompt = withSystem(prompt, systemWithGoal);
             ChatResponse response;
             try {
-                response = streamResponse(model, prompt, sink);
+                response = streamResponse(model, prompt, sink, updates);
+                if (updates != null && !updates.isEmpty()) continue;
             } catch (RuntimeException e) {
                 // Retry only a rejected image input, without executing tools again.
                 if (!stripImageParts && ChatImages.hasImagePart(messages)
@@ -388,7 +412,10 @@ public final class AgentLoop {
                 ToolCallback callback = tools.get(name);
                 String result;
                 String blocked = failureGuard.blockedReason(name, call.arguments());
-                if (computer != null && desktopCalled) {
+                if (updates != null && !updates.isEmpty()) {
+                    results.add(new ToolResponseMessage.ToolResponse(call.id(), name, "Skipped: user updated the task."));
+                    continue;
+                } else if (computer != null && desktopCalled) {
                     result = "Error: one desktop call per round. Inspect the latest frame first.";
                 } else if (blocked != null) {
                     result = blocked;
@@ -513,11 +540,11 @@ public final class AgentLoop {
         throw new IllegalStateException("Maximum tool iterations (" + MAX_ITERATIONS + ") reached");
     }
 
-    private ChatResponse streamResponse(OpenAiChatModel model, Prompt prompt, FluxSink<StreamEvent> sink) {
+    private ChatResponse streamResponse(OpenAiChatModel model, Prompt prompt, FluxSink<StreamEvent> sink, java.util.Queue<String> updates) {
         for (int attempt = 0; ; attempt++) {
             java.util.concurrent.atomic.AtomicBoolean emitted = new java.util.concurrent.atomic.AtomicBoolean();
             try {
-                return streamResponseOnce(model, prompt, sink, emitted);
+                return streamResponseOnce(model, prompt, sink, emitted, updates);
             } catch (RuntimeException e) {
                 // Retry only the model request before output. Completed tools and
                 // their results remain in the transcript, avoiding duplicate actions.
@@ -535,7 +562,7 @@ public final class AgentLoop {
     }
 
     private ChatResponse streamResponseOnce(OpenAiChatModel model, Prompt prompt, FluxSink<StreamEvent> sink,
-                                           java.util.concurrent.atomic.AtomicBoolean outputEmitted) {
+                                           java.util.concurrent.atomic.AtomicBoolean outputEmitted, java.util.Queue<String> updates) {
         rateLimiter.acquire();
         AtomicReference<ChatResponse> full = new AtomicReference<>();
         StringBuilder emitted = new StringBuilder();
@@ -543,7 +570,7 @@ public final class AgentLoop {
         // marker; released on the next token or with the final response.
         StringBuilder pending = new StringBuilder();
         StringBuilder reasoning = new StringBuilder();
-        new MessageAggregator().aggregate(model.stream(prompt).doOnNext(chunk -> {
+        var responseStream = new MessageAggregator().aggregate(model.stream(prompt).doOnNext(chunk -> {
             if (sink.isCancelled() || chunk.getResult() == null) return;
             AssistantMessage output = chunk.getResult().getOutput();
             String token = output.getText();
@@ -551,7 +578,7 @@ public final class AgentLoop {
                 // The transcript is cleaned after the turn, but the client reads the
                 // text as it streams: without this it saw "[GOAL_DONE]" as the last line
                 // of every finished answer.
-                pending.append(GoalCompletion.stripMarkers(pending + token));
+                pending.replace(0, pending.length(), GoalCompletion.stripMarkers(pending + token));
                 int held = GoalCompletion.pendingMarkerLength(pending.toString());
                 int visibleLength = pending.length() - held;
                 if (visibleLength > 0) {
@@ -585,7 +612,14 @@ public final class AgentLoop {
                 }
                 reasoning.append(delta);
             }
-        }), full::set).blockLast();
+        }), full::set);
+        // Cancel only the obsolete model stream. Never interrupt an executing tool halfway.
+        if (updates != null) {
+            responseStream = responseStream.takeUntilOther(reactor.core.publisher.Flux
+                    .interval(java.time.Duration.ofMillis(50)).filter(tick -> !updates.isEmpty()));
+        }
+        responseStream.blockLast();
+        if (updates != null && !updates.isEmpty()) return null;
         ChatResponse response = full.get();
         if (response != null && response.getResult() != null) {
             String finalText = response.getResult().getOutput().getText();
@@ -797,7 +831,10 @@ public final class AgentLoop {
      * as many as were removed and silently skip the next real message.</p>
      */
     private void persist(Session session, List<Message> messages) {
-        if (session instanceof ComputerTurn) return;
+        if (session instanceof ComputerTurn desktop) {
+            desktop.checkpoint(messages);
+            return;
+        }
         List<Message> history = new ArrayList<>();
         List<SessionEvent> fresh = new ArrayList<>();
         for (int i = 1; i < messages.size(); i++) {

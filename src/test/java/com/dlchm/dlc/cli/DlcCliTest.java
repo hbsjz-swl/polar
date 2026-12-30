@@ -5,12 +5,19 @@ import org.junit.jupiter.api.Test;
 
 class DlcCliTest {
     @Test void suggestsDesktopForChatActionsButNotEngineeringQuestions() {
-        String first = "看一下我的好友小为发的什么消息";
+        String first = "看一下我的好友小明发的什么消息";
         String next = "你要点开对话呀 看下他说的消息具体是什么 然后给他发送一条收到";
         assertTrue(DesktopRequest.suggests(first, false));
+        assertTrue(DesktopRequest.suggests("现在飞书打开了看一下我的好友 小明的最新消息是什么内容 给小明回复一句 收到", false));
+        assertTrue(DesktopRequest.suggests("请在飞书桌面应用中点击打开名字完全匹配的小明的单聊，若无法读到正文就停", false));
+        assertFalse(DesktopRequest.suggests("为什么飞书无法点击，如何操作", false));
+        assertTrue(DesktopRequest.suggests("继续", true));
+        assertFalse(DesktopRequest.suggests("继续", false));
+        assertTrue(DesktopRequest.prompt("继续", first).contains("小明"));
+        assertTrue(DesktopRequest.suggests("打开飞书查看消息，不要发", false));
         assertTrue(DesktopRequest.suggests(next, true));
-        assertTrue(DesktopRequest.prompt(next, first).contains("小为"));
-        assertTrue(DesktopRequest.suggests("点击小为查看小为发给我的消息 并且给小为回复 收到", false));
+        assertTrue(DesktopRequest.prompt(next, first).contains("小明"));
+        assertTrue(DesktopRequest.suggests("点击小明查看小明发给我的消息 并且给小明回复 收到", false));
         assertFalse(DesktopRequest.suggests("如何实现飞书点击功能", false));
         assertFalse(DesktopRequest.suggests("不要发送微信", true));
         assertFalse(DesktopRequest.suggests("打开配置文件", false));

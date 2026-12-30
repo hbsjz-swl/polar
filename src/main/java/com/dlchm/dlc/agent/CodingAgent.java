@@ -94,6 +94,16 @@ public class CodingAgent {
     /** Runs a child turn with a role-specific system instruction. */
     public Flux<StreamEvent> stream(Session session, String userMessage, int subagentDepth,
                                     String roleInstruction) {
+        return stream(session, userMessage, subagentDepth, roleInstruction, null);
+    }
+
+    public Flux<StreamEvent> streamInteractive(Session session, String userMessage,
+                                               java.util.Queue<String> updates) {
+        return stream(session, userMessage, ExecutionContext.subagentDepth(), null, updates);
+    }
+
+    private Flux<StreamEvent> stream(Session session, String userMessage, int subagentDepth,
+                                     String roleInstruction, java.util.Queue<String> updates) {
         return Flux.create(sink -> {
             OpenAiChatModel current = model;
             if (!sink.isCancelled()) {
@@ -104,7 +114,7 @@ public class CodingAgent {
                 synchronized (session) {
                     try {
                         ExecutionContext.run(session, subagentDepth,
-                                () -> loop.run(session, userMessage, sink, current, roleInstruction));
+                                () -> loop.run(session, userMessage, sink, current, roleInstruction, updates));
                         if (!sink.isCancelled()) {
                             sink.next(new StreamEvent(StreamEvent.Type.TURN_COMPLETED, "{}"));
                         }

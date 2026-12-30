@@ -23,6 +23,12 @@ final class MacDesktop implements Desktop {
 
         Pointer AXUIElementCreateSystemWide();
 
+        Pointer AXUIElementCreateApplication(int pid);
+
+        Pointer CGWindowListCopyWindowInfo(int options, int relativeToWindow);
+
+        byte CGRectMakeWithDictionaryRepresentation(Pointer dictionary, Pointer rectangle);
+
         int AXUIElementGetPid(Pointer element, IntByReference pid);
 
         int AXUIElementSetMessagingTimeout(Pointer el, float seconds);
@@ -48,6 +54,12 @@ final class MacDesktop implements Desktop {
         long CFArrayGetCount(Pointer array);
 
         Pointer CFArrayGetValueAtIndex(Pointer array, long i);
+
+        Pointer CFDictionaryGetValue(Pointer dictionary, Pointer key);
+
+        long CFNumberGetTypeID();
+
+        byte CFNumberGetValue(Pointer number, int type, IntByReference value);
 
         void CFRelease(Pointer ref);
     }
@@ -144,18 +156,83 @@ final class MacDesktop implements Desktop {
         }
     }
 
-    public synchronized Window front(boolean elements) {
+    private Pointer entry(Pointer dictionary, String key) {
+        Pointer name = names.computeIfAbsent(key, k -> cf.CFStringCreateWithCString(null, k, UTF8));
+        return cf.CFDictionaryGetValue(dictionary, name);
+    }
+
+    private int number(Pointer dictionary, String key) {
+        Pointer value = entry(dictionary, key);
+        var out = new IntByReference();
+        if (value == null || cf.CFGetTypeID(value) != cf.CFNumberGetTypeID()
+                || cf.CFNumberGetValue(value, 3, out) == 0) throw new IllegalStateException("缺少窗口信息 " + key);
+        return out.getValue();
+    }
+
+    // Some applications expose an AX application but no AXFocusedWindow.
+    // The WindowServer list is front-to-back. Never search behind another app.
+    private Window visibleWindow(int pid, String app, boolean secure) {
+        Pointer list = ax.CGWindowListCopyWindowInfo(1 | 16, 0);
+        if (list == null) throw new IllegalStateException("无法读取屏幕窗口列表");
+        try (Memory rect = new Memory(32)) {
+            for (int i = 0; i < cf.CFArrayGetCount(list); i++) {
+                Pointer item = cf.CFArrayGetValueAtIndex(list, i);
+                if (number(item, "kCGWindowLayer") != 0) continue;
+                if (number(item, "kCGWindowOwnerPID") != pid)
+                    throw new IllegalStateException("前台应用与屏幕窗口不一致，请激活目标窗口");
+                Pointer value = entry(item, "kCGWindowBounds");
+                if (value == null || ax.CGRectMakeWithDictionaryRepresentation(value, rect) == 0) break;
+                Rectangle area = new Rectangle((int) rect.getDouble(0), (int) rect.getDouble(8),
+                        (int) rect.getDouble(16), (int) rect.getDouble(24));
+                if (area.isEmpty()) break;
+                return new Window(pid, app, "window-" + number(item, "kCGWindowNumber"), area, secure, List.of());
+            }
+            throw new IllegalStateException("目标应用没有可见窗口，请展开窗口");
+        } finally {
+            release(list);
+        }
+    }
+
+    // AXFocusedApplication can be absent while NSWorkspace still knows which app is active.
+    // Bind AX to that PID, then require the same PID from the frontmost on-screen window.
+    private int frontmostPid() throws Exception {
+        String value = Desktop.run("/usr/bin/osascript", "-l", "JavaScript", "-e",
+                "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier");
+        if (!value.matches("[1-9][0-9]{0,8}")) throw new IllegalStateException("无法验证前台进程");
+        return Integer.parseInt(value);
+    }
+
+    public synchronized Window front(boolean elements) throws Exception {
         Pointer system = ax.AXUIElementCreateSystemWide();
         Pointer app = null, window = null, focus = null;
         try {
             ax.AXUIElementSetMessagingTimeout(system, 0.4f);
             app = get(system, "AXFocusedApplication");
+            IntByReference pid = new IntByReference();
+            boolean workspaceFallback = app == null || ax.AXUIElementGetPid(app, pid) != 0;
+            if (workspaceFallback) {
+                int active = frontmostPid();
+                release(app);
+                app = null;
+                app = ax.AXUIElementCreateApplication(active);
+                if (app == null || ax.AXUIElementGetPid(app, pid) != 0 || pid.getValue() != active)
+                    throw new IllegalStateException("无法确认前台应用的进程号");
+                ax.AXUIElementSetMessagingTimeout(app, 0.4f);
+            }
             window = get(app, "AXFocusedWindow");
             focus = get(app, "AXFocusedUIElement");
-            IntByReference pid = new IntByReference();
-            if (window == null || ax.AXUIElementGetPid(app, pid) != 0)
-                throw new IllegalStateException("找不到前台窗口，请先激活目标应用");
             boolean secure = "AXSecureTextField".equals(text(focus, "AXSubrole"));
+            if (window == null || bounds(window).isEmpty()) {
+                String name = text(app, "AXTitle");
+                if (name.isBlank()) name = ProcessHandle.of(pid.getValue()).flatMap(p -> p.info().command())
+                        .map(path -> java.nio.file.Path.of(path).getFileName().toString()).orElse("");
+                return visibleWindow(pid.getValue(), name, secure);
+            }
+            if (workspaceFallback) {
+                Window visible = visibleWindow(pid.getValue(), text(app, "AXTitle"), secure);
+                if (!visible.bounds().intersects(bounds(window)))
+                    throw new IllegalStateException("前台窗口位置不匹配，请重新观察");
+            }
             var result = new ArrayList<Element>();
             if (!secure && elements) {
                 visited = 0;
@@ -187,6 +264,26 @@ final class MacDesktop implements Desktop {
                     + " $.NSWorkspace.sharedWorkspace.runningApplications.js.filter(a=>a.activationPolicy==0).map(a=>a.processIdentifier+'"
                     + " '+a.localizedName.js).join('\\n"
                     + "')");
+    }
+
+    static boolean matchesApplication(String executable, String requested) {
+        if (executable == null || !executable.contains(".app/Contents/MacOS/")) return false;
+        int split = executable.indexOf(".app/Contents/MacOS/");
+        String bundle = executable.substring(executable.lastIndexOf('/', split) + 1, split);
+        String binary = executable.substring(split + ".app/Contents/MacOS/".length());
+        if (binary.contains("/")) return false;
+        return bundle.equalsIgnoreCase(requested) || binary.equalsIgnoreCase(requested)
+                || ("飞书".equals(requested) && bundle.equalsIgnoreCase("Lark") && binary.equalsIgnoreCase("Feishu"));
+    }
+
+    @Override
+    public long runningPid(String name) {
+        try (var processes = ProcessHandle.allProcesses()) {
+            var matches = processes.filter(p -> matchesApplication(p.info().command().orElse(null), name))
+                    .mapToLong(ProcessHandle::pid).limit(2).toArray();
+            if (matches.length > 1) throw new IllegalStateException("找到多个同名应用，请指定进程号");
+            return matches.length == 1 ? matches[0] : 0;
+        }
     }
 
     @Override

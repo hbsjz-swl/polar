@@ -1,7 +1,7 @@
 package com.dlchm.dlc.cli;
 
 import java.io.IOException;
-import java.util.ArrayDeque;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
@@ -26,8 +26,8 @@ import org.slf4j.LoggerFactory;
  * <p>A dedicated thread puts the terminal into raw mode for the duration of the turn
  * and reads decoded characters. ESC cancels the running turn (the agent loop already polls
  * {@code sink.isCancelled()} between iterations, so the turn unwinds at a safe
- * boundary). Anything else is accumulated into a line and, once complete, queued as
- * the next message — so "add a constraint mid-flight" works without stopping the turn.</p>
+ * boundary). Anything else is accumulated into a line and, once complete, sent to
+ * the running agent — so "add a constraint mid-flight" works without stopping the turn.</p>
  *
  * <h2>Why raw mode rather than a second LineReader</h2>
  * <p>JLine owns the terminal's attributes and its line editor would swallow ESC and
@@ -88,7 +88,7 @@ final class TurnInputWatcher {
 
     private final RawModeSource source;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
-    private final Queue<String> pending = new ArrayDeque<>();
+    private final Queue<String> pending = new ConcurrentLinkedQueue<>();
     private final StringBuilder line = new StringBuilder();
 
     private Thread thread;
@@ -143,12 +143,9 @@ final class TurnInputWatcher {
         return cancelled.get();
     }
 
-    /**
-     * Takes the queued messages typed during the turn, in order.
-     *
-     * <p>Called once, after the turn finishes; the queue is drained so a message is
-     * never delivered twice.</p>
-     */
+    /** One producer (the terminal), one consumer (the running agent). */
+    Queue<String> updates() { return pending; }
+
     List<String> drainPending() {
         List<String> drained = new ArrayList<>();
         String message;
@@ -266,7 +263,7 @@ final class TurnInputWatcher {
             line.setLength(0);
             if (message.isBlank()) return;
             pending.add(message);
-            echo("\n" + AnsiSupport.ansi("2m") + "[已排队]" + AnsiSupport.ansi("0m") + "\n");
+            echo("\n" + AnsiSupport.ansi("2m") + "[已收到补充指令]" + AnsiSupport.ansi("0m") + "\n");
             return;
         }
         if (c == BACKSPACE || c == 8) {

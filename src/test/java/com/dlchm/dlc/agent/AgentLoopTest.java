@@ -62,6 +62,57 @@ class AgentLoopTest {
         }
     }
 
+    @Test @org.junit.jupiter.api.Timeout(10)
+    void steeringCancelsUnfinishedModelAndUpdatesCurrentGoal() {
+        Fixture f = fixture("unused");
+        var queue = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+        Flux<ChatResponse> stalled = Flux.<ChatResponse>never()
+                .doOnSubscribe(s -> queue.add("只查看，不要发送"))
+                .doOnCancel(() -> cancelled.set(true));
+        when(f.model.stream(any(Prompt.class))).thenReturn(stalled, Flux.just(answer("已停止发送")));
+        f.loop.run(f.session, "查看并回复", f.sink, f.model, null, queue);
+        assertTrue(cancelled.get());
+        assertTrue(queue.isEmpty());
+        var requests = ArgumentCaptor.forClass(Prompt.class);
+        verify(f.model, times(2)).stream(requests.capture());
+        var last = requests.getValue().getInstructions();
+        assertTrue(last.get(0).getText().contains("只查看，不要发送"));
+        assertTrue(last.get(0).getText().contains("查看并回复"));
+        assertTrue(last.get(0).getText().contains("重新安排剩余步骤"));
+        assertEquals(1, last.stream().filter(m -> m instanceof UserMessage u && u.getText().equals("只查看，不要发送")).count());
+        verify(f.tool, never()).call(anyString(), any());
+    }
+
+    @Test void steeringSkipsRemainingToolsInBatch() {
+        Fixture f = fixture("ok");
+        var queue = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+        when(f.tool.call(anyString(), any())).thenAnswer(inv -> { queue.add("停止后续操作"); return "ok"; });
+        var calls = List.of(new AssistantMessage.ToolCall("a", "function", "browser_start", "{}"),
+                new AssistantMessage.ToolCall("b", "function", "browser_start", "{}"));
+        when(f.model.stream(any(Prompt.class))).thenReturn(
+                Flux.just(response(AssistantMessage.builder().content("").toolCalls(calls).build())),
+                Flux.just(answer("已停止")));
+        f.loop.run(f.session, "打开浏览器", f.sink, f.model, null, queue);
+        verify(f.tool, times(1)).call(anyString(), any());
+        var requests = ArgumentCaptor.forClass(Prompt.class);
+        verify(f.model, times(2)).stream(requests.capture());
+        assertTrue(requests.getValue().getInstructions().stream().anyMatch(m ->
+                m instanceof ToolResponseMessage t && t.getResponses().size() == 2
+                        && t.getResponses().get(1).responseData().startsWith("Skipped")));
+    }
+
+    @Test void splitGoalMarkerDoesNotLeakIntoTheTerminal() {
+        Fixture f = fixture("unused");
+        when(f.model.stream(any(Prompt.class))).thenReturn(
+                Flux.just(answer("完成["), answer("GOAL_"), answer("DONE]")));
+        f.loop.run(f.session, "检查", f.sink, f.model, null);
+        var events = ArgumentCaptor.forClass(StreamEvent.class);
+        verify(f.sink, atLeastOnce()).next(events.capture());
+        assertEquals("完成", events.getAllValues().stream().filter(e -> e.type() == StreamEvent.Type.TOKEN)
+                .map(StreamEvent::data).collect(java.util.stream.Collectors.joining()));
+    }
+
     @Test void transportRetryKeepsCompletedToolResultAndDoesNotRelaunchBrowser() {
         Fixture f = fixture("Chrome started successfully.");
         when(f.model.stream(any(Prompt.class))).thenReturn(
