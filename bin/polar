@@ -1,46 +1,76 @@
 #!/usr/bin/env bash
 # Polar - Local AI Coding Agent
 
-set -e
+set -euo pipefail
 
 DLC_HOME="${DLC_HOME:-$HOME/.dlc}"
 DLC_JAR="$DLC_HOME/dlc.jar"
-GIT_REPO_URL="https://github.com/hbsjz-swl/dlc-cli.git"
-RAW_BASE_URL="https://raw.githubusercontent.com/hbsjz-swl/dlc-cli/main"
+RELEASE_REPO="hbsjz-swl/dlc-cli"
+RELEASE_ASSET_URL="https://github.com/${RELEASE_REPO}/releases/latest/download/dlc.jar"
+RAW_BASE_URL="https://raw.githubusercontent.com/${RELEASE_REPO}/main"
+GIT_REPO_URL="https://github.com/${RELEASE_REPO}.git"
 
 if [ "${1:-}" = "upgrade" ]; then
     echo "  Upgrading Polar..."
-    TEMP_DIR=$(mktemp -d)
-    if git clone --depth 1 "$GIT_REPO_URL" "$TEMP_DIR" -q 2>/dev/null; then
-        :
-    elif command -v curl >/dev/null 2>&1; then
-        curl -fsSL -o "$TEMP_DIR/dlc.jar" "$RAW_BASE_URL/dlc.jar" 2>/dev/null || true
-        curl -fsSL -o "$TEMP_DIR/bin/polar" "$RAW_BASE_URL/bin/polar" 2>/dev/null || true
-        curl -fsSL -o "$TEMP_DIR/bin/dlc" "$RAW_BASE_URL/bin/dlc" 2>/dev/null || true
-        chmod +x "$TEMP_DIR/bin/polar" "$TEMP_DIR/bin/dlc" 2>/dev/null || true
-    fi
-    if [ -f "$TEMP_DIR/dlc.jar" ]; then
-        cp "$TEMP_DIR/dlc.jar" "$DLC_JAR"
-        if [ -f "$TEMP_DIR/bin/polar" ]; then
-            cp "$TEMP_DIR/bin/polar" "$DLC_HOME/bin/polar"
-            chmod +x "$DLC_HOME/bin/polar"
-        fi
-        if [ -f "$TEMP_DIR/bin/dlc" ]; then
-            cp "$TEMP_DIR/bin/dlc" "$DLC_HOME/bin/dlc"
-            chmod +x "$DLC_HOME/bin/dlc"
-        fi
-        echo "  Done. $(du -h "$DLC_JAR" | cut -f1)"
+    mkdir -p "$DLC_HOME/bin"
+    TEMP_DIR="$(mktemp -d "$DLC_HOME/.upgrade.XXXXXX")"
+    trap 'rm -rf "$TEMP_DIR"' EXIT
+    SOURCE=""
+
+    if command -v curl >/dev/null 2>&1 \
+        && curl -fLsS --retry 2 --connect-timeout 15 \
+            -o "$TEMP_DIR/dlc.jar" "$RELEASE_ASSET_URL"; then
+        SOURCE="GitHub Release"
+    elif command -v git >/dev/null 2>&1 \
+        && git clone --depth 1 "$GIT_REPO_URL" "$TEMP_DIR/repository" -q 2>/dev/null \
+        && [ -f "$TEMP_DIR/repository/dlc.jar" ]; then
+        # Compatibility path for the first upgrade from the old branch-based updater.
+        cp "$TEMP_DIR/repository/dlc.jar" "$TEMP_DIR/dlc.jar"
+        SOURCE="legacy repository bootstrap"
     else
-        echo "  Error: Failed to download from $GIT_REPO_URL"
-        echo "  Check that the repository is reachable and contains dlc.jar."
+        echo "  Error: Could not download a GitHub Release asset or bootstrap JAR." >&2
+        exit 1
     fi
-    rm -rf "$TEMP_DIR"
+
+    if ! unzip -tq "$TEMP_DIR/dlc.jar" >/dev/null; then
+        echo "  Error: Downloaded dlc.jar is invalid. The installed JAR was left unchanged." >&2
+        exit 1
+    fi
+
+    cp "$TEMP_DIR/dlc.jar" "$DLC_HOME/.dlc.jar.new"
+    mv "$DLC_HOME/.dlc.jar.new" "$DLC_JAR"
+
+    if [ "$SOURCE" = "GitHub Release" ] && command -v curl >/dev/null 2>&1; then
+        curl -fLsS --retry 2 -o "$TEMP_DIR/polar" "$RAW_BASE_URL/bin/polar" || true
+        curl -fLsS --retry 2 -o "$TEMP_DIR/dlc" "$RAW_BASE_URL/bin/dlc" || true
+    else
+        [ ! -f "$TEMP_DIR/repository/bin/polar" ] \
+            || cp "$TEMP_DIR/repository/bin/polar" "$TEMP_DIR/polar"
+        [ ! -f "$TEMP_DIR/repository/bin/dlc" ] \
+            || cp "$TEMP_DIR/repository/bin/dlc" "$TEMP_DIR/dlc"
+    fi
+
+    if [ -s "$TEMP_DIR/polar" ] && bash -n "$TEMP_DIR/polar"; then
+        install -m 755 "$TEMP_DIR/polar" "$DLC_HOME/bin/polar.new"
+        mv "$DLC_HOME/bin/polar.new" "$DLC_HOME/bin/polar"
+    fi
+    if [ -s "$TEMP_DIR/dlc" ] && bash -n "$TEMP_DIR/dlc"; then
+        install -m 755 "$TEMP_DIR/dlc" "$DLC_HOME/bin/dlc.new"
+        mv "$DLC_HOME/bin/dlc.new" "$DLC_HOME/bin/dlc"
+    fi
+
+    BOOT_VERSION="$(unzip -p "$DLC_JAR" META-INF/MANIFEST.MF \
+        | sed -n 's/^Spring-Boot-Version: //p' | tr -d '\r' | head -1)"
+    echo "  Done. $(du -h "$DLC_JAR" | cut -f1), Spring Boot ${BOOT_VERSION:-unknown} (${SOURCE})."
+    if [ "$SOURCE" = "legacy repository bootstrap" ]; then
+        echo "  Run 'polar upgrade' once more to install the GitHub Release asset."
+    fi
     exit 0
 fi
 
 if [ ! -f "$DLC_JAR" ]; then
-    echo "Error: dlc.jar not found at $DLC_JAR"
-    echo "Run: curl -fsSL ${RAW_BASE_URL}/install.sh | bash"
+    echo "Error: dlc.jar not found at $DLC_JAR" >&2
+    echo "Run the Polar install script first." >&2
     exit 1
 fi
 

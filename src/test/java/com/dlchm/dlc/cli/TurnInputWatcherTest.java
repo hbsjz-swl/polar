@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.StringReader;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 import org.jline.terminal.Attributes;
 import org.jline.utils.NonBlockingReader;
@@ -149,39 +148,18 @@ class TurnInputWatcherTest {
                 "the second message must not inherit the first one's text");
     }
 
-    @Test void utf8TextIsAssembledFromItsIndividualBytes() {
-        // Keystrokes arrive one byte at a time and a Chinese character is three of
-        // them. Treating each byte as a character would mangle the message, and this
-        // is a Chinese-facing CLI, so the bytes must be decoded as UTF-8 on submit.
-        TurnInputWatcher watcher = watcherOver("");
-
-        feedBytes(watcher, "北京");
-        watcher.feedForTest("\r");
-
-        assertEquals(List.of("北京"), watcher.drainPending());
+    @Test void jlineCharactersAreNotDecodedTwice() throws Exception {
+        TurnInputWatcher watcher = watcherOver("用我的chrome浏览器访问Spring AI官网🚀\r");
+        watcher.start();
+        assertTrue(waitUntil(watcher::readerStopped));
+        watcher.stop();
+        assertEquals(List.of("用我的chrome浏览器访问Spring AI官网🚀"), watcher.drainPending());
     }
 
-    @Test void backspaceRemovesAWholeMultiByteCharacter() {
+    @Test void backspaceRemovesOneUnicodeCodePoint() {
         TurnInputWatcher watcher = watcherOver("");
-
-        feedBytes(watcher, "北京");
-        watcher.feedForTest(DEL);   // one character, not one byte
-        watcher.feedForTest("\r");
-
-        assertEquals(List.of("北"), watcher.drainPending());
-    }
-
-    @Test void halfTypedCharacterStillSubmits() {
-        TurnInputWatcher watcher = watcherOver("");
-
-        // Two bytes of a three-byte character: the decoder must not throw, and the
-        // line must still submit rather than taking the session down with it.
-        byte[] bytes = "京".getBytes(StandardCharsets.UTF_8);
-        watcher.feedByteForTest(bytes[0] & 0xFF);
-        watcher.feedByteForTest(bytes[1] & 0xFF);
-        watcher.feedForTest("\r");
-
-        assertEquals(1, watcher.drainPending().size());
+        watcher.feedForTest("北京🌍" + DEL + DEL + "方\r");
+        assertEquals(List.of("北方"), watcher.drainPending());
     }
 
     @Test void stopIsSafeWithoutStart() {
@@ -220,12 +198,6 @@ class TurnInputWatcherTest {
         watcher.stop();
 
         assertTrue(source.restored, "terminal attributes must be put back");
-    }
-
-    private static void feedBytes(TurnInputWatcher watcher, String text) {
-        for (byte b : text.getBytes(StandardCharsets.UTF_8)) {
-            watcher.feedByteForTest(b & 0xFF);
-        }
     }
 
     /** Raw-mode source over a string; no tty involved. */

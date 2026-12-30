@@ -19,6 +19,8 @@ import java.util.function.BooleanSupplier;
 class ComputerTurnTest {
     static class Fake implements DesktopIO, Desktop {
         boolean approve = true, secure, changed, switchOnApproval;
+        AppGrants.Decision decision = AppGrants.Decision.ONCE;
+        long pid = 23456789;
         volatile boolean esc;
         volatile Point pointer = new Point();
         int clicks, reviews;
@@ -30,7 +32,7 @@ class ComputerTurnTest {
 
         public Window front(boolean elements) {
             return new Window(
-                    changed ? 12345678 : 23456789,
+                    changed ? 12345678 : pid,
                     "Notes",
                     "demo",
                     new Rectangle(-1600, 10, 1600, 600),
@@ -80,14 +82,44 @@ class ComputerTurnTest {
             events.add("up" + key);
         }
 
-        public boolean approve(String text, BufferedImage preview, BooleanSupplier stopped) {
+        public AppGrants.Decision approve(String text, BufferedImage preview, AppGrants.App app, BooleanSupplier stopped) {
             reviews++;
             if (switchOnApproval) changed = true;
-            return approve;
+            return approve ? decision : AppGrants.Decision.DENY;
         }
     }
 
     final Fake io = new Fake();
+
+    @Test
+    void taskGrantSkipsRepeatPromptsButNeverWindowLists(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        var grants = new AppGrants("https://test.local", dir);
+        var path = java.nio.file.Path.of(ProcessHandle.current().info().command().orElseThrow());
+        var app = grants.executable(path);
+        assertNotNull(app);
+        grants.remember(app, AppGrants.Decision.TASK);
+        assertTrue(grants.allows(app));
+        assertFalse(new AppGrants("https://test.local", dir).allows(app));
+        assertFalse(grants.allows(null));
+        assertFalse(grants.allows(new AppGrants("https://other.local", dir).executable(path)));
+    }
+
+    @Test
+    void persistentGrantCanBeListedAndRevoked(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        var grants = new AppGrants("https://one.local", dir);
+        var app = grants.process(ProcessHandle.current().pid());
+        assertNotNull(app);
+        grants.remember(app, AppGrants.Decision.ALWAYS);
+        var again = new AppGrants("https://one.local", dir);
+        assertTrue(again.allows(again.process(ProcessHandle.current().pid())));
+        var other = new AppGrants("https://two.local", dir);
+        assertFalse(other.allows(other.process(ProcessHandle.current().pid())));
+        assertTrue(AppGrants.manage(dir, null).contains(app.id()));
+        AppGrants.manage(dir, app.id());
+        assertFalse(again.allows(app));
+    }
 
     ComputerTurn turn() {
         return new ComputerTurn("localhost", io, io);

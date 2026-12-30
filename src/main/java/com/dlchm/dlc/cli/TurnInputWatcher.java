@@ -1,10 +1,6 @@
 package com.dlchm.dlc.cli;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.CodingErrorAction;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,7 +24,7 @@ import org.slf4j.LoggerFactory;
  *
  * <h2>How this works</h2>
  * <p>A dedicated thread puts the terminal into raw mode for the duration of the turn
- * and reads bytes directly. ESC cancels the running turn (the agent loop already polls
+ * and reads decoded characters. ESC cancels the running turn (the agent loop already polls
  * {@code sink.isCancelled()} between iterations, so the turn unwinds at a safe
  * boundary). Anything else is accumulated into a line and, once complete, queued as
  * the next message — so "add a constraint mid-flight" works without stopping the turn.</p>
@@ -60,7 +56,7 @@ final class TurnInputWatcher {
      * actually reports "nothing yet" — it returns {@link #NO_INPUT} — and it
      * keeps {@link #stop()} responsive instead of blocking on an idle terminal.</p>
      */
-    private static final long READ_TIMEOUT_NANOS = 50_000_000L;
+    private static final long READ_TIMEOUT_MS = 50L;
 
     /**
      * How long ESC waits for a possible continuation byte.
@@ -68,7 +64,7 @@ final class TurnInputWatcher {
      * <p>Long enough that the rest of an arrow-key sequence has arrived, short enough
      * that a bare ESC feels immediate.</p>
      */
-    private static final long ESC_SETTLE_NANOS = 30_000_000L;
+    private static final long ESC_SETTLE_MS = 30L;
 
     /** {@link NonBlockingReader#READ_EXPIRED}: the timed read found nothing. */
     private static final int NO_INPUT = NonBlockingReader.READ_EXPIRED;
@@ -77,7 +73,7 @@ final class TurnInputWatcher {
      * The slice of terminal control this class needs.
      *
      * <p>{@link Terminal} has twenty-odd abstract methods and most of them have nothing
-     * to do with reading keys. Narrowing the dependency to raw-mode entry and a byte
+     * to do with reading keys. Narrowing the dependency to raw-mode entry and a character
      * reader keeps the input handling below testable without a tty, which is the only
      * way to cover the ESC-versus-arrow-key distinction.</p>
      */
@@ -93,7 +89,7 @@ final class TurnInputWatcher {
     private final RawModeSource source;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final Queue<String> pending = new ArrayDeque<>();
-    private final ByteArrayOutputStream line = new ByteArrayOutputStream();
+    private final StringBuilder line = new StringBuilder();
 
     private Thread thread;
     private volatile boolean running;
@@ -114,9 +110,9 @@ final class TurnInputWatcher {
             // JLine supplies the port-correct baseline (VMIN/VTIME, Windows consoles);
             // only the flags this class depends on are forced afterwards, and each is
             // best-effort because a non-POSIX terminal does not support all of them.
-            Attributes previous = terminal.getAttributes();
-            Attributes raw = terminal.enterRawMode();
-            if (raw == null) raw = new Attributes(previous);
+            // enterRawMode returns the previous attributes, not the newly applied ones.
+            Attributes previous = terminal.enterRawMode();
+            Attributes raw = terminal.getAttributes();
             forceLocalFlag(raw, Attributes.LocalFlag.ECHO, false);
             // Signal chars off so Ctrl-C arrives as byte 3 instead of killing the JVM,
             // which would lose the session along with the turn.
@@ -181,12 +177,15 @@ final class TurnInputWatcher {
         running = false;
         Thread current = thread;
         if (current != null) {
-            current.interrupt();
             try {
                 // Joined so the restore in the reader's finally block has completed
                 // before the caller touches the terminal again; otherwise the main
                 // thread's next readLine could race the attribute change.
-                current.join(2_000);
+                current.join(500);
+                if (current.isAlive()) {
+                    current.interrupt();
+                    current.join(1_500);
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
@@ -208,7 +207,7 @@ final class TurnInputWatcher {
         NonBlockingReader reader = source.reader();
         try {
             while (running && !Thread.currentThread().isInterrupted()) {
-                int c = reader.read(READ_TIMEOUT_NANOS);
+                int c = reader.read(READ_TIMEOUT_MS);
                 if (c == NO_INPUT) continue;
                 if (c < 0) break;
                 handle(c);
@@ -241,11 +240,6 @@ final class TurnInputWatcher {
         }
     }
 
-    /** Feeds one raw byte value, for multi-byte character cases. */
-    void feedByteForTest(int value) {
-        handle(value);
-    }
-
     /** Waits for the reader thread to finish, so the restore path can be asserted. */
     void awaitStoppedForTest() throws InterruptedException {
         Thread current = thread;
@@ -268,58 +262,27 @@ final class TurnInputWatcher {
             return;
         }
         if (c == ENTER || c == NEWLINE) {
-            String message = currentLine().strip();
-            line.reset();
+            String message = line.toString().strip();
+            line.setLength(0);
             if (message.isBlank()) return;
             pending.add(message);
-            echo("\n" + AnsiSupport.ansi("2m") + "[已排队] " + message + AnsiSupport.ansi("0m") + "\n");
+            echo("\n" + AnsiSupport.ansi("2m") + "[已排队]" + AnsiSupport.ansi("0m") + "\n");
             return;
         }
         if (c == BACKSPACE || c == 8) {
-            // Editing happens on the decoded string so one Backspace removes one
-            // character, not one byte of a multi-byte one.
-            String text = currentLine();
-            if (!text.isEmpty()) {
-                int end = text.offsetByCodePoints(text.length(), -1);
-                line.reset();
-                line.writeBytes(text.substring(0, end).getBytes(StandardCharsets.UTF_8));
+            if (!line.isEmpty()) {
+                int cp = line.codePointBefore(line.length());
+                line.setLength(line.length() - Character.charCount(cp));
+                echo("\b \b".repeat(Math.max(0, org.jline.utils.WCWidth.wcwidth(cp))));
             }
             return;
         }
+        // NonBlockingReader already decodes the tty. Keep UTF-16 code units intact,
+        // including both halves of supplementary characters.
         if (c >= 32 && c != 127) {
-            line.write(c);
-            // Echo only once a character is complete, otherwise a three-byte Chinese
-            // character would print as three unrelated latin glyphs.
-            String decoded = currentLine();
-            if (!decoded.isEmpty()) {
-                echo(String.valueOf(decoded.charAt(decoded.offsetByCodePoints(decoded.length(), -1))));
-            }
-            return;
-        }
-        // Other control bytes belong to the line editor's own key bindings and carry
-        // no message content.
-    }
-
-    /**
-     * Decodes what has been typed so far.
-     *
-     * <p>Bytes are accumulated and decoded as UTF-8 rather than one char at a time: a
-     * Chinese character is three bytes, and treating each as its own character would
-     * both mangle the text and echo three glyphs per keystroke.</p>
-     *
-     * <p>A malformed tail decodes to U+FFFD instead of throwing — a partially typed
-     * character must not break the line being edited.</p>
-     */
-    private String currentLine() {
-        byte[] bytes = line.toByteArray();
-        if (bytes.length == 0) return "";
-        java.nio.charset.CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPLACE)
-                .onUnmappableCharacter(CodingErrorAction.REPLACE);
-        try {
-            return decoder.decode(java.nio.ByteBuffer.wrap(bytes)).toString();
-        } catch (CharacterCodingException e) {
-            return new String(bytes, StandardCharsets.UTF_8);
+            line.append((char) c);
+            if (!Character.isHighSurrogate((char) c))
+                echo(new String(Character.toChars(line.codePointBefore(line.length()))));
         }
     }
 
@@ -337,7 +300,7 @@ final class TurnInputWatcher {
      */
     private boolean nextByteIsSequence() {
         try {
-            return source.reader().peek(ESC_SETTLE_NANOS) == '[';
+            return source.reader().peek(ESC_SETTLE_MS) == '[';
         } catch (IOException e) {
             return false;
         }
@@ -348,7 +311,7 @@ final class TurnInputWatcher {
         try {
             // Consume up to the final byte of a CSI sequence (letters terminate them).
             for (int i = 0; i < 8; i++) {
-                int c = reader.read(READ_TIMEOUT_NANOS);
+                int c = reader.read(READ_TIMEOUT_MS);
                 if (c == NO_INPUT || c < 0) return;
                 if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '~') return;
             }

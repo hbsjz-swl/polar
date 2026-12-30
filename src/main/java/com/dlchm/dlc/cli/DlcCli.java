@@ -108,8 +108,8 @@ public class DlcCli {
                 }
             } catch (Exception ignored) { }
             String shown = clipDetail(detail, 500);
-            System.out.println((failed ? ANSI_YELLOW : ANSI_DIM) + "[tool " + name + "] "
-                    + (failed ? "失败: " : "完成: ") + shown + ANSI_RESET);
+            System.out.println((failed ? ANSI_YELLOW : ANSI_DIM) + "[tool " + TurnDisplay.plain(name) + "] "
+                    + (failed ? "失败: " : "完成: ") + TurnDisplay.plain(shown) + ANSI_RESET);
         } catch (Exception ignored) { }
     }
 
@@ -149,7 +149,7 @@ public class DlcCli {
                              ANSI_GREEN + p.getFileName() + ": loaded" + ANSI_RESET));
             } catch (Exception ignored) {}
             System.out.println(ANSI_DIM + "Type your request. /quit to exit, /clear to clear, /sessions to list, /resume <id> to resume, /fork to branch, /forget to clear memory, /sub <task> to delegate to a subagent, /config to reconfigure." + ANSI_RESET);
-            System.out.println(ANSI_DIM + "/computer <任务> 单次桌面操作，/computer voice 本地语音输入。" + ANSI_RESET);
+            System.out.println(ANSI_DIM + "/computer <任务> 桌面操作，/computer voice 语音输入，/computer permissions 查看授权。" + ANSI_RESET);
             System.out.println(ANSI_DIM + "While a task runs: press ESC to stop it, or type a message and press Enter to queue it for the next turn." + ANSI_RESET);
             System.out.println();
 
@@ -289,8 +289,8 @@ public class DlcCli {
 
     private void computer(String prompt, LineReader reader) {
         if (prompt.isEmpty() || prompt.equals("help")) {
-            System.out.println("/computer <任务> 或 /computer voice，每次仅授权一个任务。"
-                    + "请使用本地图形桌面，双击 Esc 立即停止，移动鼠标可接管。");
+            System.out.println("/computer <任务> 或 /computer voice。可按应用允许本次、本任务或始终允许。"
+                    + "双击 Esc 立即停止，移动鼠标可接管。\n/computer permissions 查看授权，/computer revoke <授权ID|all> 撤销。");
             return;
         }
         try {
@@ -299,17 +299,24 @@ public class DlcCli {
                 System.out.println("桌面控制仅限本机交互终端。");
                 return;
             }
+            if (prompt.equals("permissions") || prompt.equals("revoke") || prompt.startsWith("revoke ")) {
+                System.out.println(ComputerTurn.permissions(prompt.equals("permissions") ? null : prompt.substring(6).strip()));
+                System.out.println("撤销授权请使用 /computer revoke <授权ID|all>");
+                return;
+            }
             if (prompt.equals("voice")) {
                 String draft = VoiceInput.listen();
                 prompt = reader.readLine("核对听写后回车发送，清空取消 > ", null, (Character)null, draft).strip();
                 if (prompt.isEmpty()) return;
             }
-            String host = java.net.URI.create(agent.currentModel().getOptions().getBaseUrl()).getHost();
-            if (host == null) throw new IllegalStateException("模型服务地址无效");
-            System.out.println("桌面任务 · 模型服务 " + host + "，截图和动作会弹窗确认。双击 Esc 停止。");
+            var endpoint = java.net.URI.create(agent.currentModel().getOptions().getBaseUrl());
+            if (endpoint.getHost() == null || endpoint.getScheme() == null) throw new IllegalStateException("模型服务地址无效");
+            String host = endpoint.getScheme() + "://" + endpoint.getHost()
+                    + (endpoint.getPort() < 0 ? "" : ":" + endpoint.getPort());
+            System.out.println("桌面任务 · 模型服务 " + host + "，已授权应用可自动操作。双击 Esc 停止。");
             try (ComputerTurn turn = ComputerTurn.start(host)) {
                 processMessage(turn, prompt, reader);
-                if (turn.stopped()) System.out.println("桌面控制已停止，请检查当前窗口。");
+                if (turn.stopped()) System.out.println("桌面控制已停止。" + turn.stopReason());
             }
         } catch (Exception | LinkageError e) {
             System.out.println("无法完成桌面操作：" + e.getMessage());
@@ -321,13 +328,8 @@ public class DlcCli {
         System.out.print(ANSI_CYAN + "polar> " + ANSI_RESET);
 
         CountDownLatch latch = new CountDownLatch(1);
-        StringBuilder fullResponse = new StringBuilder();
-
-        boolean[] inReasoning = {false};
-        long[] thinkStart = {0};
-        int[] thinkCount = {0};
+        TurnDisplay display = new TurnDisplay(System.out, ANSI_CYAN + "polar> " + ANSI_RESET);
         String[] usageInfo = {null};
-        String[] spinner = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
 
         // Reads the keyboard while the turn runs: ESC stops it, and anything typed
         // plus Enter is queued as the next message. Started before the subscription so
@@ -343,26 +345,17 @@ public class DlcCli {
                             if (event.type() == StreamEvent.Type.TURN_STARTED
                                     || event.type() == StreamEvent.Type.TURN_COMPLETED) return;
                             if (event.type() == StreamEvent.Type.USAGE) {
-                                usageInfo[0] = event.data();
+                                usageInfo[0] = TurnDisplay.plain(event.data());
                                 return;
                             }
                             if (event.type() == StreamEvent.Type.REASONING) {
-                                if (!inReasoning[0]) {
-                                    inReasoning[0] = true;
-                                    thinkStart[0] = System.currentTimeMillis();
-                                    thinkCount[0] = 0;
-                                }
-                                thinkCount[0]++;
-                                long elapsed = (System.currentTimeMillis() - thinkStart[0]) / 1000;
-                                String spin = spinner[thinkCount[0] % spinner.length];
-                                System.out.print("\r" + ANSI_CYAN + "polar> "
-                                        + ANSI_DIM + spin + " thinking... (" + elapsed + "s)"
-                                        + ANSI_RESET + ansi("K"));
-                                System.out.flush();
-                            } else if (event.type() == StreamEvent.Type.APPROVAL_REQUIRED) {
+                                display.thinking();
+                                return;
+                            }
+                            if (event.type() == StreamEvent.Type.APPROVAL_REQUIRED) {
                                 handleApproval(event.data(), reader);
                             } else if (event.type() == StreamEvent.Type.TOOL_CALL_STARTED) {
-                                System.out.println("\n" + ANSI_DIM + "[tool] " + event.data() + ANSI_RESET);
+                                System.out.println("\n" + ANSI_DIM + "[tool] " + TurnDisplay.plain(event.data()) + ANSI_RESET);
                             } else if (event.type() == StreamEvent.Type.TOOL_OUTPUT) {
                                 printToolOutcome(event.data());
                             } else if (event.type() == StreamEvent.Type.TOOL_CALL_FINISHED) {
@@ -370,42 +363,29 @@ public class DlcCli {
                             } else if (event.type() == StreamEvent.Type.CANCELLED) {
                                 System.out.println("\n" + ANSI_YELLOW + "Turn cancelled." + ANSI_RESET);
                             } else {
-                                if (inReasoning[0]) {
-                                    inReasoning[0] = false;
-                                    System.out.print("\r" + ansi("K"));
-                                    System.out.print(ANSI_CYAN + "polar> " + ANSI_RESET);
-                                }
-                                System.out.print(event.data());
-                                fullResponse.append(event.data());
+                                display.text(event.data());
                             }
                         },
                         error -> {
-                            if (inReasoning[0]) {
-                                System.out.print("\r" + ansi("K"));
-                            }
                             System.out.println();
                             String msg = error.getMessage() != null ? error.getMessage() : "";
                             if (isModelError(msg)) {
                                 System.out.println(ANSI_YELLOW + "模型不可用或无访问权限。" + ANSI_RESET);
-                                System.out.println(ANSI_DIM + "错误详情: " + msg + ANSI_RESET);
+                                System.out.println(ANSI_DIM + "错误详情: " + TurnDisplay.plain(msg) + ANSI_RESET);
                                 System.out.println(ANSI_YELLOW + "请确认模型名称是否正确，输入 /config 重新配置。" + ANSI_RESET);
                             } else if (isAuthError(msg)) {
                                 System.out.println(ANSI_YELLOW + "API Key 无效或已过期。" + ANSI_RESET);
-                                System.out.println(ANSI_DIM + "错误详情: " + msg + ANSI_RESET);
+                                System.out.println(ANSI_DIM + "错误详情: " + TurnDisplay.plain(msg) + ANSI_RESET);
                                 System.out.println(ANSI_YELLOW + "输入 /config 重新配置，或直接输入消息重试。" + ANSI_RESET);
                             } else if (isTransientError(msg)) {
                                 System.out.println(ANSI_YELLOW + "服务暂时不可用，请稍后重试。" + ANSI_RESET);
-                                System.out.println(ANSI_DIM + "错误详情: " + msg + ANSI_RESET);
+                                System.out.println(ANSI_DIM + "错误详情: " + TurnDisplay.plain(msg) + ANSI_RESET);
                             } else {
-                                System.out.println(ANSI_YELLOW + "Error: " + msg + ANSI_RESET);
+                                System.out.println(ANSI_YELLOW + "Error: " + TurnDisplay.plain(msg) + ANSI_RESET);
                             }
                             latch.countDown();
                         },
                         () -> {
-                            if (inReasoning[0]) {
-                                System.out.print("\r" + ansi("K"));
-                                System.out.print(ANSI_CYAN + "polar> " + ANSI_RESET);
-                            }
                             System.out.println();
                             if (usageInfo[0] != null) {
                                 System.out.println(ANSI_DIM + usageInfo[0] + ANSI_RESET);
@@ -439,7 +419,7 @@ public class DlcCli {
         // mid-flight ("只要高铁") is applied to the next turn instead of being lost.
         if (watcher != null) {
             for (String queued : watcher.drainPending()) {
-                System.out.println(ANSI_DIM + "(已排队) " + queued + ANSI_RESET);
+                System.out.println(ANSI_DIM + "正在处理排队的消息…" + ANSI_RESET);
                 processMessage(session, queued, reader);
             }
         }
@@ -517,14 +497,14 @@ public class DlcCli {
         // The depth is set for the duration of the call so the manager records a
         // level-1 task and the child's own delegation stays blocked.
         ExecutionContext.run(session, 0, () ->
-                System.out.println(subagentManager.delegate(prompt, null)));
+                System.out.println(TurnDisplay.plain(subagentManager.delegate(prompt, null))));
     }
 
     private void handleApproval(String data, LineReader reader) {        try {
             JsonNode node = objectMapper.readTree(data);
             String id = node.path("approvalId").asText("");
             String summary = node.path("summary").asText("");
-            String answer = reader.readLine("\n" + ANSI_YELLOW + "Approve " + summary
+            String answer = reader.readLine("\n" + ANSI_YELLOW + "Approve " + TurnDisplay.plain(summary)
                     + "? [y/N] " + ANSI_RESET);
             if (answer != null && (answer.equalsIgnoreCase("y") || answer.equalsIgnoreCase("yes"))) {
                 approvalManager.approve(id);

@@ -38,7 +38,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     private final Desktop desktop;
     private final DesktopIO robot;
     private final ScheduledExecutorService monitor;
-    private final AtomicBoolean stopped = new AtomicBoolean();
+    private final AtomicReference<String> stopReason = new AtomicReference<>();
     private final AtomicBoolean closed = new AtomicBoolean();
     private final Object pointerLock = new Object();
     private Point expected;
@@ -57,6 +57,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     private int remaining = 60;
     private final int maxWidth;
     private final String destination;
+    private final AppGrants grants;
+
+    public static String permissions(String revoke) throws java.io.IOException {
+        return AppGrants.manage(AppGrants.directory(), revoke);
+    }
 
     public static ComputerTurn start(String destination) throws Exception {
         if (GraphicsEnvironment.isHeadless()) throw new IllegalStateException("需要本地图形桌面");
@@ -70,8 +75,13 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     }
 
     ComputerTurn(String destination, DesktopIO input, Desktop bindings) {
+        this(destination, input, bindings, new AppGrants(destination, AppGrants.directory()));
+    }
+
+    ComputerTurn(String destination, DesktopIO input, Desktop bindings, AppGrants grants) {
         super("computer", "local");
         this.destination = destination;
+        this.grants = grants;
         this.maxWidth =
                 Math.max(640, Math.min(2560, Integer.getInteger("dlc.computer.max-width", 1440)));
         robot = input;
@@ -91,7 +101,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     }
 
     public boolean stopped() {
-        return stopped.get();
+        return stopReason.get() != null;
+    }
+
+    public String stopReason() {
+        return stopReason.get();
     }
 
     public byte[] takeImage() {
@@ -101,7 +115,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     }
 
     public void stop() {
-        stopped.set(true);
+        stop("任务已结束");
+    }
+
+    private void stop(String reason) {
+        stopReason.compareAndSet(null, reason);
     }
 
     public void close() {
@@ -124,7 +142,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             boolean down = desktop.escape();
             if (down && !escDown) {
                 long now = System.nanoTime();
-                if (lastEsc != 0 && now - lastEsc < 650_000_000L) stop();
+                if (lastEsc != 0 && now - lastEsc < 650_000_000L) stop("检测到双击 Esc");
                 lastEsc = now;
             }
             escDown = down;
@@ -132,12 +150,12 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                 checkPointer();
             }
         } catch (Throwable failure) {
-            stop();
+            stop("桌面监控失败 " + failure.getClass().getSimpleName());
         }
     }
 
     private void checkPointer() {
-        if (expected != null && expected.distance(robot.pointer()) > 4) stop();
+        if (expected != null && expected.distance(robot.pointer()) > 4) stop("检测到鼠标移动，已交还控制");
     }
 
     private void check() {
@@ -145,16 +163,26 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             throw new CancellationException("桌面控制已停止");
     }
 
-    private void review(String description, BufferedImage preview) throws Exception {
+    private void review(String description, BufferedImage preview, AppGrants.App app, Desktop.Window target)
+            throws Exception {
         check();
+        if (target != null) verify(target);
         synchronized (pointerLock) {
             checkPointer();
+            check();
+            if (grants.allows(app)) {
+                if (expected == null) expected = robot.pointer();
+                return;
+            }
             expected = null;
         }
-        if (!robot.approve(description, preview, this::stopped)) stop();
+        var decision = robot.approve(description, preview, app, this::stopped);
+        if (decision == null || decision == AppGrants.Decision.DENY) stop("未获得授权或确认已超时");
         check();
+        grants.remember(app, decision);
         EventQueue.invokeAndWait(() -> {});
         Thread.sleep(150);
+        if (target != null) desktop.afterPanel(target.pid());
         synchronized (pointerLock) {
             expected = robot.pointer();
         }
@@ -229,7 +257,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                         + (visual ? " 发送本图及下列界面信息？" : " 仅发送下列界面文字？")
                         + "请检查隐私内容。\n"
                         + details,
-                next.image());
+                next.image(), grants.process(w.pid()), w);
+        verify(w);
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         ImageIO.write(next.image(), "jpg", bytes);
         check();
@@ -266,7 +295,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             name = "computer_window",
             description =
                     "list running apps, activate by numeric PID, open by application name,"
-                            + " minimize/maximize/restore current window. Observe after switching.")
+                            + " minimize/maximize/restore current window. Separate command and target:"
+                            + " {\"command\":\"open\",\"target\":\"Calculator\"}. Observe after switching.")
     public synchronized String window(String command, @ToolParam(required = false) String target)
             throws Exception {
         check();
@@ -275,7 +305,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         if ("list".equals(command)) {
             String list = desktop.windows();
             list = list.substring(0, Math.min(3500, list.length()));
-            review("向 " + destination + " 发送窗口列表？\n" + list, null);
+            review("向 " + destination + " 发送窗口列表？\n" + list, null, null, null);
             return list;
         }
         if (!Set.of("activate", "open", "minimize", "maximize", "restore").contains(command))
@@ -287,16 +317,21 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             throw new IllegalArgumentException("请输入进程号");
         boolean current = !command.equals("open") && !command.equals("activate");
         Desktop.Window w = current ? front(false) : null;
+        Desktop.Launch launch = command.equals("open") ? desktop.resolve(target) : null;
+        long pid = current ? w.pid() : launch == null ? Long.parseLong(target) : 0;
+        var app = launch == null ? grants.process(pid) : grants.executable(launch.executable());
         if (--remaining < 0) throw new IllegalStateException("动作预算已用完");
         review(
                 "窗口操作 "
                         + command
                         + "  "
                         + (current ? ScreenFrame.clean(w.app() + " " + w.title()) : target),
-                null);
+                null, app, w);
         if (current) verify(w);
+        if (app != null && !app.equals(launch == null ? grants.process(pid) : grants.executable(launch.executable())))
+            throw new IllegalStateException("目标应用已变更，请重新确认");
         check();
-        desktop.window(command, target);
+        desktop.window(command, launch == null ? target : launch.target());
         Thread.sleep(300);
         return "Window command issued. Verify with computer_view.";
     }
@@ -398,7 +433,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             }
             summary.append('\n');
         }
-        review(summary.toString(), f.image());
+        review(summary.toString(), f.image(), grants.process(f.window().pid()), f.window());
         int done = 0;
         try {
             verify(f.window());
@@ -419,7 +454,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                     + ". "
                     + observe(null, null, null, null, null);
         } catch (Exception e) {
-            stop();
+            stop("动作执行中断，已完成 " + done + " 个动作。"
+                    + (e instanceof IllegalStateException ? e.getMessage() : e.getClass().getSimpleName()));
             throw new IllegalStateException("已完成 " + done + " 个动作，后续状态不确定，已停止，请手动确认", e);
         }
     }
@@ -459,6 +495,9 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                         ? f.refs().get(ref).bounds()
                         : new Rectangle(p.x - 30, p.y - 20, 60, 40);
         DesktopPanel.mark(box, "Polar · " + ScreenFrame.clean(label), this::stopped);
+        check();
+        desktop.afterPanel(f.window().pid());
+        verify(f.window());
         return "Highlighted";
     }
 

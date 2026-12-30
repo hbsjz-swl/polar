@@ -99,6 +99,14 @@ cd /your/project
 polar
 ```
 
+### 重启与端口占用
+
+Polar 启动前会检查 Web 服务的监听地址和端口，默认端口为 `19869`，可通过 `SERVER_PORT` 或 `--server.port` 指定。使用安装脚本提供的启动器时，即使工作目录不同，再次启动也会接管同一端口。
+
+- 若唯一监听者是当前用户从同一 JAR 路径启动的旧 Polar，新实例会通知旧实例退出，等端口释放后继续启动。被 Ctrl+Z 挂起的旧实例也会收到退出信号。等待 10 秒后若仍未释放端口，会再次核对进程身份，仅对确认仍在监听的旧实例强制停止。旧实例中正在运行的任务可能中断。
+- 若监听者是其他程序、其他安装副本，或无法确定身份，Polar 会保留原进程并提示冲突。macOS 通过 `lsof` 查询监听者，Linux 使用 `lsof` 或 `ss`，Windows 使用 PowerShell。
+- 需要保留已有会话时，可用 `polar --server.port=0` 分配空闲端口，或用 `polar --spring.main.web-application-type=none` 只开终端。`polar exec` 不启动 Web 服务，也不会接管端口。
+
 ### 首次启动
 
 首次运行会提示配置 API 连接：
@@ -450,7 +458,18 @@ export SPRING_AI_OPENAI_API_KEY="$AGNES_API_KEY"
 polar upgrade
 ```
 
-会自动下载最新版版本并替换，无需重新安装。
+程序从 GitHub Release 下载 JAR。源码仓库只保存启动脚本，避免将 100 MB 以上的 JAR 推入 Git。
+
+首次切换到 Release 下载方式时，旧版启动脚本需要先更新自己。首次请连续运行两次 `polar upgrade`。
+之后每次升级只需运行一次。安装脚本会直接下载 Release 附件。
+
+维护者发布新版本时，在项目根目录运行：
+
+```bash
+bash release.sh
+```
+
+脚本会先构建 JAR，再将小型安装脚本推送到 `dlc-cli` 仓库，并通过已保存的 GitHub Git 凭据创建 Release、上传 `dlc.jar`。首次使用需要凭据具备仓库内容和 Release 写入权限。
 
 ---
 

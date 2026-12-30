@@ -34,6 +34,14 @@ interface Desktop extends AutoCloseable {
 
     void window(String command, String target) throws Exception;
 
+    record Launch(String target, java.nio.file.Path executable) {}
+
+    default Launch resolve(String name) {
+        return new Launch(name, null);
+    }
+
+    default void afterPanel(long targetPid) throws Exception {}
+
     boolean escape();
 
     default void close() {}

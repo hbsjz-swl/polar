@@ -181,6 +181,42 @@ final class MacDesktop implements Desktop {
                     + "')");
     }
 
+    @Override
+    public Launch resolve(String name) {
+        try {
+            String result = Desktop.run("/usr/bin/osascript", "-l", "JavaScript", "-e",
+                    "function run(argv) { ObjC.import('AppKit');"
+                    + "const p=$.NSWorkspace.sharedWorkspace.fullPathForApplication(argv[0]);"
+                    + "return p.js+'\\n'+$.NSBundle.bundleWithPath(p).executablePath.js; }", name);
+            String[] lines = result.split("\\R");
+            if (lines.length == 2 && lines[0].startsWith("/") && lines[0].endsWith(".app")
+                    && lines[1].startsWith(lines[0] + "/Contents/MacOS/"))
+                return new Launch(lines[0], java.nio.file.Path.of(lines[1]));
+        } catch (Exception ignored) {
+            // Fall back to a single approval when Launch Services cannot resolve the name.
+        }
+        return Desktop.super.resolve(name);
+    }
+
+    @Override
+    public synchronized void afterPanel(long targetPid) throws Exception {
+        // Clicking a non-focusable Swing panel can still activate the Java app on macOS.
+        // Never take focus back from a different application the user selected.
+        Pointer system = ax.AXUIElementCreateSystemWide(), app = null;
+        try {
+            app = get(system, "AXFocusedApplication");
+            IntByReference pid = new IntByReference();
+            if (app != null && ax.AXUIElementGetPid(app, pid) == 0
+                    && pid.getValue() == ProcessHandle.current().pid()) {
+                window("activate", Long.toString(targetPid));
+                Thread.sleep(180);
+            }
+        } finally {
+            release(app);
+            release(system);
+        }
+    }
+
     public void window(String command, String target) throws Exception {
         if (command.equals("open")) {
             Desktop.run("/usr/bin/open", "-a", target);

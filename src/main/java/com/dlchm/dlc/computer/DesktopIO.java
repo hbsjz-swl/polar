@@ -24,7 +24,7 @@ interface DesktopIO {
 
     void keyRelease(int code);
 
-    boolean approve(String description, BufferedImage image, BooleanSupplier stopped)
+    AppGrants.Decision approve(String description, BufferedImage image, AppGrants.App app, BooleanSupplier stopped)
             throws Exception;
 
     final class Local extends Robot implements DesktopIO {
@@ -43,9 +43,9 @@ interface DesktopIO {
                     .toArray(Rectangle[]::new);
         }
 
-        public boolean approve(String description, BufferedImage image, BooleanSupplier stopped)
+        public AppGrants.Decision approve(String description, BufferedImage image, AppGrants.App app, BooleanSupplier stopped)
                 throws Exception {
-            return DesktopPanel.approve(description, image, stopped);
+            return DesktopPanel.approve(description, image, app, stopped);
         }
     }
 }

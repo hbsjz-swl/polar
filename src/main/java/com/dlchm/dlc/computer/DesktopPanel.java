@@ -11,10 +11,10 @@ import javax.swing.*;
 final class DesktopPanel {
     private DesktopPanel() {}
 
-    static boolean approve(
-            String summary, BufferedImage preview, java.util.function.BooleanSupplier stopped)
+    static AppGrants.Decision approve(
+            String summary, BufferedImage preview, AppGrants.App app, java.util.function.BooleanSupplier stopped)
             throws Exception {
-        CompletableFuture<Boolean> answer = new CompletableFuture<>();
+        CompletableFuture<AppGrants.Decision> answer = new CompletableFuture<>();
         JWindow[] holder = new JWindow[1];
         try {
             SwingUtilities.invokeAndWait(
@@ -62,13 +62,32 @@ final class DesktopPanel {
                         description.setLineWrap(true);
                         description.setWrapStyleWord(true);
                         content.add(new JScrollPane(description));
+                        if (app != null) {
+                            var scope = new JTextArea("应用授权包括控制该软件的所有窗口，以及向下列服务发送画面和控件。"
+                                    + "「始终允许」跨任务和重启生效，可用 /computer permissions 查看并撤销。\n"
+                                    + app.description().replaceAll("[\\p{Cc}\\p{Cf}]", " "), 4, 46);
+                            scope.setEditable(false);
+                            scope.setLineWrap(true);
+                            scope.setWrapStyleWord(true);
+                            scope.setForeground(new Color(151, 68, 12));
+                            scope.setBackground(new Color(255, 246, 225));
+                            content.add(new JScrollPane(scope), BorderLayout.SOUTH);
+                        }
                         panel.add(content);
                         var buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT));
                         JButton cancel = new JButton("拒绝并停止"), ok = new JButton("仅允许本次");
-                        cancel.addActionListener(e -> answer.complete(false));
-                        ok.addActionListener(e -> answer.complete(true));
+                        cancel.addActionListener(e -> answer.complete(AppGrants.Decision.DENY));
+                        ok.addActionListener(e -> answer.complete(AppGrants.Decision.ONCE));
                         buttons.add(cancel);
                         buttons.add(ok);
+                        if (app != null) {
+                            JButton task = new JButton("本任务允许此应用");
+                            JButton always = new JButton("始终允许此应用");
+                            task.addActionListener(e -> answer.complete(AppGrants.Decision.TASK));
+                            always.addActionListener(e -> answer.complete(AppGrants.Decision.ALWAYS));
+                            buttons.add(task);
+                            buttons.add(always);
+                        }
                         panel.add(buttons, BorderLayout.SOUTH);
                         window.setContentPane(panel);
                         window.pack();
@@ -78,7 +97,7 @@ final class DesktopPanel {
             long end = System.nanoTime() + TimeUnit.MINUTES.toNanos(2);
             while (!answer.isDone() && !stopped.getAsBoolean() && System.nanoTime() < end)
                 Thread.sleep(35);
-            return !stopped.getAsBoolean() && answer.getNow(false);
+            return stopped.getAsBoolean() ? AppGrants.Decision.DENY : answer.getNow(AppGrants.Decision.DENY);
         } finally {
             SwingUtilities.invokeLater(
                     () -> {
