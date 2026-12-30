@@ -1,6 +1,8 @@
 package com.dlchm.dlc.cli;
 
 import com.dlchm.dlc.agent.CodingAgent;
+import com.dlchm.dlc.computer.ComputerTurn;
+import com.dlchm.dlc.computer.VoiceInput;
 import com.dlchm.dlc.agent.ApprovalManager;
 import com.dlchm.dlc.agent.ExecutionContext;
 import com.dlchm.dlc.agent.SubagentManager;
@@ -147,6 +149,7 @@ public class DlcCli {
                              ANSI_GREEN + p.getFileName() + ": loaded" + ANSI_RESET));
             } catch (Exception ignored) {}
             System.out.println(ANSI_DIM + "Type your request. /quit to exit, /clear to clear, /sessions to list, /resume <id> to resume, /fork to branch, /forget to clear memory, /sub <task> to delegate to a subagent, /config to reconfigure." + ANSI_RESET);
+            System.out.println(ANSI_DIM + "/computer <任务> 单次桌面操作，/computer voice 本地语音输入。" + ANSI_RESET);
             System.out.println(ANSI_DIM + "While a task runs: press ESC to stop it, or type a message and press Enter to queue it for the next turn." + ANSI_RESET);
             System.out.println();
 
@@ -236,8 +239,6 @@ public class DlcCli {
                             + "  并发=" + sub.getMaxConcurrent()
                             + "  超时=" + sub.getTimeoutSeconds() + "s"
                             + " (硬上限 " + sub.getMaxTimeoutSeconds() + "s)" + ANSI_RESET);
-                    System.out.println(ANSI_DIM + "  Responses 历史回放兼容: "
-                            + properties.getResponses().getReplayToolCallId() + ANSI_RESET);
                     continue;
                 }
                 if (trimmed.toLowerCase().startsWith("/install ")) {
@@ -275,10 +276,43 @@ public class DlcCli {
                     continue;
                 }
 
+                if (trimmed.equals("/computer") || trimmed.startsWith("/computer ")) {
+                    computer(trimmed.substring(9).trim(), reader);
+                    continue;
+                }
                 processMessage(session, trimmed, reader);
             }
         } catch (Exception e) {
             System.err.println("Terminal error: " + e.getMessage());
+        }
+    }
+
+    private void computer(String prompt, LineReader reader) {
+        if (prompt.isEmpty() || prompt.equals("help")) {
+            System.out.println("/computer <任务> 或 /computer voice，每次仅授权一个任务。"
+                    + "请使用本地图形桌面，双击 Esc 立即停止，移动鼠标可接管。");
+            return;
+        }
+        try {
+            if (System.getenv("SSH_CONNECTION") != null || System.getenv("SSH_TTY") != null
+                    || System.console() == null) {
+                System.out.println("桌面控制仅限本机交互终端。");
+                return;
+            }
+            if (prompt.equals("voice")) {
+                String draft = VoiceInput.listen();
+                prompt = reader.readLine("核对听写后回车发送，清空取消 > ", null, (Character)null, draft).strip();
+                if (prompt.isEmpty()) return;
+            }
+            String host = java.net.URI.create(agent.currentModel().getOptions().getBaseUrl()).getHost();
+            if (host == null) throw new IllegalStateException("模型服务地址无效");
+            System.out.println("桌面任务 · 模型服务 " + host + "，截图和动作会弹窗确认。双击 Esc 停止。");
+            try (ComputerTurn turn = ComputerTurn.start(host)) {
+                processMessage(turn, prompt, reader);
+                if (turn.stopped()) System.out.println("桌面控制已停止，请检查当前窗口。");
+            }
+        } catch (Exception | LinkageError e) {
+            System.out.println("无法完成桌面操作：" + e.getMessage());
         }
     }
 
@@ -298,7 +332,7 @@ public class DlcCli {
         // Reads the keyboard while the turn runs: ESC stops it, and anything typed
         // plus Enter is queued as the next message. Started before the subscription so
         // a keystroke during the very first token is not missed.
-        TurnInputWatcher watcher = terminal == null ? null : new TurnInputWatcher(terminal);
+        TurnInputWatcher watcher = terminal == null || session instanceof ComputerTurn ? null : new TurnInputWatcher(terminal);
         if (watcher != null) watcher.start();
         Disposable[] subscription = {null};
 
@@ -386,7 +420,7 @@ public class DlcCli {
         // Disposing is what cancels the turn — the loop polls sink.isCancelled()
         // between iterations and unwinds at a safe boundary.
         while (latch.getCount() > 0) {
-            if (watcher != null && watcher.isCancelled()) {
+            if ((watcher != null && watcher.isCancelled()) || (session instanceof ComputerTurn c && c.stopped())) {
                 System.out.println();
                 System.out.println(ANSI_YELLOW + "已中断本轮执行。" + ANSI_RESET);
                 if (subscription[0] != null) subscription[0].dispose();
@@ -398,6 +432,7 @@ public class DlcCli {
             Thread.currentThread().interrupt();
         } finally {
             if (watcher != null) watcher.stop();
+            if (session instanceof ComputerTurn && subscription[0] != null) subscription[0].dispose();
         }
 
         // Anything typed while the turn ran is fed back in, so a constraint added

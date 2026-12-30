@@ -6,7 +6,7 @@ import com.dlchm.dlc.config.DlcProperties;
 import com.dlchm.dlc.sandbox.SandboxPathResolver;
 import com.dlchm.dlc.session.MarkdownSessionStore;
 import com.dlchm.dlc.session.Session;
-import com.dlchm.dlc.tools.MemoryTool;
+import com.dlchm.dlc.tools.DlcMemoryTools;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,8 +35,8 @@ class AgentLoopTest {
         Fixture f = fixture("Chrome started successfully.");
         when(f.model.stream(any(Prompt.class))).thenReturn(
                 Flux.just(toolCall()), Flux.error(handshake()), Flux.just(answer("已读取执行记录")));
-        f.loop.run(f.session, "前台搜索", f.sink, f.model);
-        verify(f.tool, times(1)).call("{}");
+        f.loop.run(f.session, "前台搜索", f.sink, f.model, null);
+        verify(f.tool, times(1)).call(eq("{}"), any());
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, times(3)).stream(requests.capture());
         for (int i = 1; i <= 2; i++) {
@@ -49,9 +49,9 @@ class AgentLoopTest {
     @Test void interruptionAfterStreamedTextDoesNotDuplicateOutputByRetrying() {
         Fixture f = fixture("unused");
         when(f.model.stream(any(Prompt.class))).thenReturn(Flux.concat(Flux.just(answer("正在操作")), Flux.error(handshake())));
-        assertThrows(RuntimeException.class, () -> f.loop.run(f.session, "搜索", f.sink, f.model));
+        assertThrows(RuntimeException.class, () -> f.loop.run(f.session, "搜索", f.sink, f.model, null));
         verify(f.model, times(1)).stream(any(Prompt.class));
-        verify(f.tool, never()).call(anyString());
+        verify(f.tool, never()).call(anyString(), any());
     }
 
     @Test void largeStructuredFailureRemainsFailedAfterCompactionAndPersistence() throws Exception {
@@ -59,7 +59,7 @@ class AgentLoopTest {
                 + "\"},\"error\":\"late failure\"}";
         Fixture f = fixture(result);
         when(f.model.stream(any(Prompt.class))).thenReturn(Flux.just(toolCall()), Flux.just(answer("操作失败")));
-        f.loop.run(f.session, "搜索", f.sink, f.model);
+        f.loop.run(f.session, "搜索", f.sink, f.model, null);
         List<StreamEvent> events = new ArrayList<>();
         ArgumentCaptor<StreamEvent> emitted = ArgumentCaptor.forClass(StreamEvent.class);
         verify(f.sink, atLeastOnce()).next(emitted.capture());
@@ -82,7 +82,7 @@ class AgentLoopTest {
                 Flux.just(toolCall("browser_view", "当前截图确认是携程火车票查询页")),
                 Flux.just(answer("完成")));
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, times(3)).stream(requests.capture());
@@ -103,7 +103,7 @@ class AgentLoopTest {
                 Flux.just(answer("价格 ¥777，要不要我继续，下一步我继续帮你查")), // gate spent -> ask guard must fire
                 Flux.just(answer("完成")));                                // clean finish
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, times(5)).stream(requests.capture());
@@ -120,7 +120,7 @@ class AgentLoopTest {
                 Flux.just(toolCall("browser_action", "")),
                 Flux.just(answer("石家庄往返最低 ¥550 + ¥800 = ¥1350。如果你愿意，我下一步可以继续补查高铁票价。")));
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         // The answer quotes two observed values, so the closing sentence is an offer.
         // Re-driving it would promote an unrequested extra into mandatory work.
@@ -135,7 +135,7 @@ class AgentLoopTest {
                 Flux.just(answer("还没拿到价格。要不要我继续查，下一步我接着对比？")),
                 Flux.just(answer("已按要求完成对比。")));
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, times(3)).stream(requests.capture());
@@ -157,7 +157,7 @@ class AgentLoopTest {
                 Flux.just(toolCall("browser_action", "")),
                 Flux.just(answer("改用结果页直达 URL。")));
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         // Six clicks all "succeeded" while the page never moved. Only the unchanged URL
         // exposes the deadlock, so the hint must appear on the seventh request.
@@ -170,7 +170,7 @@ class AgentLoopTest {
 
     @Test void navigatingToANewPageClearsTheStallStreak() {
         Fixture f = fixture("browser_action", "unused");
-        when(f.tool.call(anyString())).thenReturn(
+        when(f.tool.call(anyString(), any())).thenReturn(
                 page("https://flights.ctrip.com/online/list/oneway-sjw-xmn"),
                 page("https://flights.ctrip.com/online/list/oneway-pek-xmn"),
                 page("https://flights.ctrip.com/online/list/oneway-tsn-xmn"),
@@ -186,7 +186,7 @@ class AgentLoopTest {
                 Flux.just(toolCall("browser_action", "")),
                 Flux.just(answer("汇总完成。")));
 
-        f.loop.run(f.session, "查一下机票价格", f.sink, f.model);
+        f.loop.run(f.session, "查一下机票价格", f.sink, f.model, null);
 
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, times(7)).stream(requests.capture());
@@ -210,16 +210,17 @@ class AgentLoopTest {
         ToolCallback tool = mock(ToolCallback.class);
         when(tool.getToolDefinition()).thenReturn(ToolDefinition.builder().name(toolName)
                 .description("start").inputSchema("{\"type\":\"object\"}").build());
-        when(tool.call(anyString())).thenReturn(result);
+        when(tool.call(anyString(), any())).thenReturn(result);
         OpenAiChatModel model = mock(OpenAiChatModel.class);
         when(model.getOptions()).thenReturn(OpenAiChatOptions.builder().model("test").build());
-        DlcProperties props = mock(DlcProperties.class);
-        when(props.getContextWindowTokens()).thenReturn(8192);
-        MemoryTool memory = mock(MemoryTool.class);
-        when(memory.loadAllMemory()).thenReturn("");
+        DlcProperties props = new DlcProperties();
+        props.setContextCompressionEnabled(false);
+        props.setContextWindowTokens(8192);
+        DlcMemoryTools memory = mock(DlcMemoryTools.class);
+        when(memory.systemPrompt()).thenReturn("");
         AgentLoop loop = new AgentLoop(() -> new ToolCallback[]{tool},
                 new SandboxPathResolver(workspace.toString(), List.of()), memory, props, "test",
-                new AgnesRequestRateLimiter(), new ApprovalManager(), mock(MarkdownSessionStore.class));
+                new AgnesRequestRateLimiter(), new ApprovalManager(), mock(MarkdownSessionStore.class), mock(org.springframework.ai.session.SessionService.class));
         return new Fixture(loop, new Session("test", "test", "test"), model, tool, mock(FluxSink.class));
     }
 

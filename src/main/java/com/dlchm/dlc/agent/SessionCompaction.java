@@ -6,7 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.content.MediaContent;
-import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
+import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.session.SessionService;
 import org.springframework.ai.session.compaction.ChatModelSummarizer;
 import org.springframework.ai.session.compaction.CompactionResult;
@@ -94,7 +94,7 @@ public final class SessionCompaction {
      * @return whether the working list changed.
      */
     public boolean compressIfNeeded(Session session, List<Message> messages, ToolCallback[] tools,
-                                    int configuredWindow, OpenAiResponsesChatModel model) {
+                                    int configuredWindow, OpenAiChatModel model) {
         int threshold = ContextCompressor.compactionThreshold(configuredWindow);
         if (ContextCompressor.estimate(messages, tools) <= threshold) return false;
 
@@ -107,7 +107,7 @@ public final class SessionCompaction {
         // Through the streaming decorator: the summarizer issues a non-streaming
         // call(), which the gateway answers with a 500 (see StreamingCallChatModel).
         ChatModelSummarizer summarizer = ChatModelSummarizer.builder(new StreamingCallChatModel(model))
-                .chatOptions(model.getOptions().mutate().maxOutputTokens(SUMMARY_MAX_TOKENS).build())
+                .chatOptions(model.getOptions().mutate().maxCompletionTokens(SUMMARY_MAX_TOKENS).build())
                 .systemPrompt(SYSTEM_PROMPT)
                 .shadowPrompt(SHADOW_PROMPT)
                 .onSummarizationFailure(request -> log.warn(

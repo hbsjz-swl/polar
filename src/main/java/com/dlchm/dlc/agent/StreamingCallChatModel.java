@@ -7,7 +7,7 @@ import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.MessageAggregator;
 import org.springframework.ai.chat.prompt.ChatOptions;
 import org.springframework.ai.chat.prompt.Prompt;
-import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
+import org.springframework.ai.openai.OpenAiChatModel;
 
 /**
  * A {@link ChatModel} whose {@code call()} is answered through {@code stream()}.
@@ -28,9 +28,9 @@ import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
  * model-written summary on this gateway without anyone noticing.</p>
  */
 public final class StreamingCallChatModel implements ChatModel {
-    private final OpenAiResponsesChatModel delegate;
+    private final OpenAiChatModel delegate;
 
-    public StreamingCallChatModel(OpenAiResponsesChatModel delegate) {
+    public StreamingCallChatModel(OpenAiChatModel delegate) {
         this.delegate = delegate;
     }
 
@@ -50,7 +50,7 @@ public final class StreamingCallChatModel implements ChatModel {
     }
 
     @Override
-    public ChatOptions getDefaultOptions() {
-        return delegate.getDefaultOptions();
+    public ChatOptions getOptions() {
+        return delegate.getOptions();
     }
 }

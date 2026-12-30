@@ -18,7 +18,7 @@ import org.springaicommunity.agent.dream.DreamState;
 import org.springaicommunity.agent.dream.DreamTrigger;
 import org.springaicommunity.agent.dream.DreamTriggers;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
+import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.session.SessionService;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Component;
@@ -121,7 +121,7 @@ public class MemoryDreamer {
     }
 
     private DreamResult dream(Path root, String userId) {
-        OpenAiResponsesChatModel model = agent.getObject().currentModel();
+        OpenAiChatModel model = agent.getObject().currentModel();
         DreamMode mode = "propose".equalsIgnoreCase(properties.getDream().getMode())
                 ? DreamMode.PROPOSE : DreamMode.AUTO_APPLY;
         // One fresh service per cycle: it binds a model, which /config can change.

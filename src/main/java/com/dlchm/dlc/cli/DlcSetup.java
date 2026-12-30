@@ -31,7 +31,6 @@ public class DlcSetup {
     private static final String KEY_SUBAGENT_MAX_CONCURRENT = "subagent-max-concurrent";
     private static final String KEY_SUBAGENT_TIMEOUT = "subagent-timeout";
     private static final String KEY_SUBAGENT_MAX_TIMEOUT = "subagent-max-timeout";
-    private static final String KEY_REPLAY_TOOL_CALL_ID = "replay-tool-call-id";
 
     /**
      * 每项：配置键、提示标签、中文说明、默认值。
@@ -57,25 +56,21 @@ public class DlcSetup {
                     "600"),
     };
 
-    private static final Field[] RESPONSES_FIELDS = {
-            new Field(KEY_REPLAY_TOOL_CALL_ID, "工具调用历史兼容模式 (auto/always/never)",
-                    "恢复旧会话时，是否给缺少 itemId 的历史工具调用补一个临时 fc_ 前缀 id。auto = 已知需要 id 的兼容网关预补、其它网关遇到该 400 才补（默认）；always = 每轮都补；never = 不补。官方 OpenAI 网关 store=false 按值重放时 id 本就可选，建议保持 auto 或设 never",
-                    "auto"),
-    };
-
     /**
      * 检查配置是否存在，不存在则引导用户配置。
      * 将配置设置为系统属性，供 Spring Boot 读取。
      */
     public static void ensureConfigured() {
-        String envUrl = System.getenv("SPRING_AI_OPENAI_RESPONSES_BASE_URL");
+        String envUrl = System.getenv("SPRING_AI_OPENAI_CHAT_BASE_URL");
+        if (envUrl == null || envUrl.isBlank()) envUrl = System.getenv("SPRING_AI_OPENAI_RESPONSES_BASE_URL");
         String envKey = System.getenv("SPRING_AI_OPENAI_API_KEY");
-        String envModel = System.getenv("SPRING_AI_OPENAI_RESPONSES_MODEL");
+        String envModel = System.getenv("SPRING_AI_OPENAI_CHAT_MODEL");
+        if (envModel == null || envModel.isBlank()) envModel = System.getenv("SPRING_AI_OPENAI_RESPONSES_MODEL");
         if (envUrl != null && !envUrl.isBlank() && envKey != null && !envKey.isBlank()
                 && envModel != null && !envModel.isBlank()) {
-            System.setProperty("spring.ai.openai.responses.base-url", envUrl);
+            System.setProperty("spring.ai.openai.chat.base-url", envUrl);
             System.setProperty("spring.ai.openai.api-key", envKey);
-            System.setProperty("spring.ai.openai.responses.model", envModel);
+            System.setProperty("spring.ai.openai.chat.model", envModel);
             return;
         }
         Properties config = loadConfig();
@@ -149,17 +144,12 @@ public class DlcSetup {
         writer.write("# Polar 配置\n");
         writer.write("# 由 /config 命令生成，可直接编辑后重启生效。\n");
         writer.write("#\n");
-        writeField(writer, config, KEY_BASE_URL, "仅支持 Responses API；填写服务地址前缀，代码会在末尾请求 /responses，不支持 Chat Completions");
+        writeField(writer, config, KEY_BASE_URL, "Chat Completions 服务前缀，例如 https://apihub.agnes-ai.com/v1");
         writeField(writer, config, KEY_API_KEY, "API 密钥，保存后本文件权限收紧为仅当前用户可读写");
         writeField(writer, config, KEY_MODEL, "使用的模型名称");
         writer.write("\n# ── 子 Agent（Sub Agent）──\n");
         writer.write("# 子 Agent 用独立会话并行执行独立任务，只把最终总结回传给主会话。\n");
         for (Field field : SUBAGENT_FIELDS) {
-            writeField(writer, config, field.key(), field.comment());
-        }
-        writer.write("\n# ── Responses API 历史回放兼容 ──\n");
-        writer.write("# 只影响旧会话的请求体，不会改写会话文件；官方 OpenAI 网关请用 auto 或 never。\n");
-        for (Field field : RESPONSES_FIELDS) {
             writeField(writer, config, field.key(), field.comment());
         }
     }
@@ -185,12 +175,9 @@ public class DlcSetup {
         for (Field field : SUBAGENT_FIELDS) {
             if (field.key().equals(key)) return field.def();
         }
-        for (Field field : RESPONSES_FIELDS) {
-            if (field.key().equals(key)) return field.def();
-        }
         return switch (key) {
-            case KEY_BASE_URL -> "https://dashscope.aliyuncs.com/compatible-mode/v1";
-            case KEY_MODEL -> "qwen3.8-27b";
+            case KEY_BASE_URL -> "https://apihub.agnes-ai.com/v1";
+            case KEY_MODEL -> "agnes-3.0-flash";
             default -> "（无）";
         };
     }
@@ -204,18 +191,18 @@ public class DlcSetup {
         System.out.println(ANSI_CYAN + "  ║        POLAR - 初始化设置                ║" + ANSI_RESET);
         System.out.println(ANSI_CYAN + "  ╚══════════════════════════════════════╝" + ANSI_RESET);
         System.out.println();
-        System.out.println(ANSI_YELLOW + "  DLC 当前仅支持 OpenAI Responses API，不支持 Chat Completions API。" + ANSI_RESET);
+        System.out.println(ANSI_YELLOW + "  Polar 使用 OpenAI 兼容的 Chat Completions 流式接口。" + ANSI_RESET);
         System.out.println(ANSI_DIM + "  Configure your LLM API connection." + ANSI_RESET);
         System.out.println(ANSI_DIM + "  Config will be saved to: " + CONFIG_FILE + ANSI_RESET);
         System.out.println(ANSI_DIM + "  You can reconfigure later with /config command." + ANSI_RESET);
         System.out.println();
 
         // API Base URL (required)
-        String currentUrl = existing.getProperty(KEY_BASE_URL, "");
+        String currentUrl = existing.getProperty(KEY_BASE_URL, defaultOf(KEY_BASE_URL));
         String baseUrl = promptRequired(console, reader,
-                "Responses API Base URL",
+                "Chat Completions Base URL",
                 currentUrl,
-                "仅填写 Responses API 地址前缀（例如 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1），程序会自动请求 /responses；不要填写 Chat Completions 地址或 /responses 路径。");
+                "填服务地址前缀，例如 https://apihub.agnes-ai.com/v1，自动请求 /chat/completions。");
 
         // API Key (required)
         String currentKey = existing.getProperty(KEY_API_KEY, "");
@@ -227,11 +214,11 @@ public class DlcSetup {
                 "Your API key (input is hidden)");
 
         // Model
-        String currentModel = existing.getProperty(KEY_MODEL, "");
+        String currentModel = existing.getProperty(KEY_MODEL, defaultOf(KEY_MODEL));
         String model = promptRequired(console, reader,
                 "Model name",
                 currentModel,
-                "e.g., qwen3.8-27b");
+                "e.g., agnes-3.0-flash");
 
         System.out.println();
         System.out.println(ANSI_CYAN + "  ── 子 Agent（Sub Agent）──" + ANSI_RESET);
@@ -245,16 +232,6 @@ public class DlcSetup {
             existing.setProperty(field.key(), value);
         }
 
-        System.out.println();
-        System.out.println(ANSI_CYAN + "  ── Responses API 历史回放兼容 ──" + ANSI_RESET);
-        System.out.println(ANSI_DIM + "  仅影响旧会话的请求体，不会改写会话文件。" + ANSI_RESET);
-        System.out.println();
-        for (Field field : RESPONSES_FIELDS) {
-            String current = existing.getProperty(field.key(), field.def());
-            String value = promptRequired(console, reader, field.label(), current, field.comment());
-            existing.setProperty(field.key(), value);
-        }
-
         Properties config = new Properties();
         config.setProperty(KEY_BASE_URL, baseUrl);
         config.setProperty(KEY_API_KEY, apiKey);
@@ -262,9 +239,6 @@ public class DlcSetup {
         // Copy the subagent keys collected above; runSetupWizard receives and
         // mutates `existing`, so the properties are already set there.
         for (Field field : SUBAGENT_FIELDS) {
-            config.setProperty(field.key(), existing.getProperty(field.key(), field.def()));
-        }
-        for (Field field : RESPONSES_FIELDS) {
             config.setProperty(field.key(), existing.getProperty(field.key(), field.def()));
         }
 
@@ -351,17 +325,15 @@ public class DlcSetup {
         String model = config.getProperty(KEY_MODEL);
 
         if (baseUrl != null && !baseUrl.isBlank()) {
-            System.setProperty("spring.ai.openai.responses.base-url", baseUrl);
+            System.setProperty("spring.ai.openai.chat.base-url", baseUrl);
         }
         if (apiKey != null && !apiKey.isBlank()) {
             System.setProperty("spring.ai.openai.api-key", apiKey);
         }
         if (model != null && !model.isBlank()) {
-            System.setProperty("spring.ai.openai.responses.model", model);
+            System.setProperty("spring.ai.openai.chat.model", model);
         }
         applySubagentToSystemProperties(config);
-        // Responses replay compatibility is a Spring-bound dlc.* property too.
-        setIfPresent("dlc.responses.replay-tool-call-id", config, KEY_REPLAY_TOOL_CALL_ID);
     }
 
     /**
@@ -408,18 +380,6 @@ public class DlcSetup {
                 subagent.getTimeoutSeconds(), 1));
         subagent.setMaxTimeoutSeconds(parseInt(config, KEY_SUBAGENT_MAX_TIMEOUT,
                 subagent.getMaxTimeoutSeconds(), 1));
-        String replayMode = config.getProperty(KEY_REPLAY_TOOL_CALL_ID);
-        if (replayMode != null && !replayMode.isBlank()) {
-            String value = replayMode.trim();
-            if (value.equalsIgnoreCase("auto") || value.equalsIgnoreCase("always")
-                    || value.equalsIgnoreCase("never")) {
-                properties.getResponses().setReplayToolCallId(value);
-            } else {
-                System.err.println(ANSI_YELLOW + "Warning: " + KEY_REPLAY_TOOL_CALL_ID
-                        + " 只能是 auto/always/never，沿用 "
-                        + properties.getResponses().getReplayToolCallId() + ANSI_RESET);
-            }
-        }
     }
 
     private static boolean parseBoolean(String value) {

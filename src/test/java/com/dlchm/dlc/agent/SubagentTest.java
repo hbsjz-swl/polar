@@ -10,7 +10,7 @@ import com.dlchm.dlc.session.Session;
 import com.dlchm.dlc.session.SessionManager;
 import com.dlchm.dlc.tools.ApprovalRequiredException;
 import com.dlchm.dlc.tools.BrowserTool;
-import com.dlchm.dlc.tools.MemoryTool;
+import com.dlchm.dlc.tools.DlcMemoryTools;
 import com.dlchm.dlc.tools.ReadFileTool;
 import com.dlchm.dlc.tools.SubagentTool;
 import com.dlchm.dlc.tools.ToolOutputTruncator;
@@ -52,7 +52,7 @@ class SubagentTest {
         f.props.getSubagent().setEnabled(false);
         String result = f.manager.delegate("do the work", null);
         assertTrue(result.contains("disabled"), result);
-        verify(f.agent, never()).chat(any(Session.class), anyString(), anyInt());
+        verify(f.agent, never()).chat(any(Session.class), anyString(), anyInt(), isNull());
     }
 
     @Test void nestingBeyondMaxDepthIsRefused() {
@@ -68,7 +68,7 @@ class SubagentTest {
         f.props.getSubagent().setMaxDepth(3);
         ExecutionContext.call(f.session, 1, () -> f.manager.delegate("child work", null));
         ArgumentCaptor<Integer> depth = ArgumentCaptor.forClass(Integer.class);
-        verify(f.agent).chat(any(Session.class), eq("child work"), depth.capture());
+        verify(f.agent).chat(any(Session.class), eq("child work"), depth.capture(), isNull());
         assertEquals(2, depth.getValue(),
                 "the child must run one level deeper than its parent, not reset to 0");
     }
@@ -90,7 +90,7 @@ class SubagentTest {
         // The child blocks on a latch the test never releases, so the clamp shows
         // up as a short bounded wait instead of the requested 9999 seconds.
         CountDownLatch hold = new CountDownLatch(1);
-        when(f.agent.chat(any(Session.class), anyString(), anyInt())).thenAnswer(inv -> {
+        when(f.agent.chat(any(Session.class), anyString(), anyInt(), isNull())).thenAnswer(inv -> {
             hold.await(60, TimeUnit.SECONDS);
             return "never";
         });
@@ -107,13 +107,13 @@ class SubagentTest {
         ToolCallback gated = mock(ToolCallback.class);
         when(gated.getToolDefinition()).thenReturn(ToolDefinition.builder()
                 .name("write_file").description("write").inputSchema("{\"type\":\"object\"}").build());
-        when(gated.call(anyString())).thenThrow(
+        when(gated.call(anyString(), any())).thenThrow(
                 new ApprovalRequiredException("req-1", "write_file", "overwrite pom.xml"));
         ToolCallback[] tools = {gated};
         AgentLoop loop = new AgentLoop(() -> tools,
-                new SandboxPathResolver(workspace.toString(), List.of()), mock(MemoryTool.class),
+                new SandboxPathResolver(workspace.toString(), List.of()), mock(DlcMemoryTools.class),
                 f.props, "test", new AgnesRequestRateLimiter(), new ApprovalManager(),
-                mock(MarkdownSessionStore.class));
+                mock(MarkdownSessionStore.class), mock(org.springframework.ai.session.SessionService.class));
         // The fixture model only ever answers with text, so the gated tool would
         // never run and the approval path would go untested.
         OpenAiChatModel calling = mock(OpenAiChatModel.class);
@@ -125,7 +125,7 @@ class SubagentTest {
         Session child = new Session("subagent", "test", "test");
         // Depth 1 with the real 10-minute approval deadline: without the guard
         // this test hangs for ten minutes instead of failing.
-        ExecutionContext.run(child, 1, () -> loop.run(child, "overwrite the pom", f.sink, calling));
+        ExecutionContext.run(child, 1, () -> loop.run(child, "overwrite the pom", f.sink, calling, null));
         ArgumentCaptor<StreamEvent> emitted = ArgumentCaptor.forClass(StreamEvent.class);
         verify(f.sink, atLeastOnce()).next(emitted.capture());
         String toolResult = emitted.getAllValues().stream()
@@ -140,7 +140,7 @@ class SubagentTest {
 
     @Test void parentTurnKeepsBothBrowserAndDelegation() {
         Fixture f = fixture();
-        f.loop.run(f.session, "parent work", f.sink, f.model);
+        f.loop.run(f.session, "parent work", f.sink, f.model, null);
         List<String> offered = offeredToolNames(f);
         assertTrue(offered.contains("browser_view"), offered.toString());
         assertTrue(offered.contains("delegate_task"), offered.toString());
@@ -149,7 +149,7 @@ class SubagentTest {
     @Test void childTurnHidesBrowserAndDelegationToolsButKeepsFileTools() {
         Fixture f = fixture();
         Session child = new Session("subagent", "test", "test");
-        ExecutionContext.run(child, 1, () -> f.loop.run(child, "child work", f.sink, f.model));
+        ExecutionContext.run(child, 1, () -> f.loop.run(child, "child work", f.sink, f.model, null));
         ArgumentCaptor<Prompt> requests = ArgumentCaptor.forClass(Prompt.class);
         verify(f.model, atLeastOnce()).stream(requests.capture());
         List<String> offered = names(requests.getAllValues().get(0));
@@ -162,7 +162,7 @@ class SubagentTest {
     @Test void disablingTheSwitchAtRuntimeHidesTheDelegationTool() {
         Fixture f = fixture();
         f.props.getSubagent().setEnabled(false);
-        f.loop.run(f.session, "parent work", f.sink, f.model);
+        f.loop.run(f.session, "parent work", f.sink, f.model, null);
         assertFalse(offeredToolNames(f).contains("delegate_task"),
                 "a tool the model can see but never succeed at invites pointless calls: "
                         + offeredToolNames(f));
@@ -171,12 +171,12 @@ class SubagentTest {
     @Test void reEnablingAtRuntimeBringsTheToolBack() {
         Fixture f = fixture();
         f.props.getSubagent().setEnabled(false);
-        f.loop.run(f.session, "off", f.sink, f.model);
+        f.loop.run(f.session, "off", f.sink, f.model, null);
         assertFalse(offeredToolNames(f).contains("delegate_task"));
 
         f.props.getSubagent().setEnabled(true);
         clearInvocations(f.model, f.sink);
-        f.loop.run(f.session, "on", f.sink, f.model);
+        f.loop.run(f.session, "on", f.sink, f.model, null);
         assertTrue(offeredToolNames(f).contains("delegate_task"),
                 "/config must be able to turn the feature back on without a restart");
     }
@@ -187,7 +187,7 @@ class SubagentTest {
         f.props.getSubagent().setTimeoutSeconds(2);
         CountDownLatch hold = new CountDownLatch(1);
         CountDownLatch started = new CountDownLatch(1);
-        when(f.agent.chat(any(Session.class), anyString(), anyInt())).thenAnswer(inv -> {
+        when(f.agent.chat(any(Session.class), anyString(), anyInt(), isNull())).thenAnswer(inv -> {
             started.countDown();
             hold.await(10, TimeUnit.SECONDS);
             return "done";
@@ -215,7 +215,7 @@ class SubagentTest {
         f.props.getSubagent().setTimeoutSeconds(2);
         CountDownLatch hold = new CountDownLatch(1);
         CountDownLatch started = new CountDownLatch(1);
-        when(f.agent.chat(any(Session.class), anyString(), anyInt())).thenAnswer(inv -> {
+        when(f.agent.chat(any(Session.class), anyString(), anyInt(), isNull())).thenAnswer(inv -> {
             started.countDown();
             hold.await(10, TimeUnit.SECONDS);
             return "done";
@@ -243,7 +243,7 @@ class SubagentTest {
     @Test void cancellationMarksTheTaskCancelledAndStampsFinishTime() {
         Fixture f = fixture();
         CountDownLatch hold = new CountDownLatch(1);
-        when(f.agent.chat(any(Session.class), anyString(), anyInt())).thenAnswer(inv -> {
+        when(f.agent.chat(any(Session.class), anyString(), anyInt(), isNull())).thenAnswer(inv -> {
             hold.await(10, TimeUnit.SECONDS);
             return "done";
         });
@@ -309,10 +309,11 @@ class SubagentTest {
 
     private Fixture fixture() {
         DlcProperties props = new DlcProperties();
+        props.setContextCompressionEnabled(false);
         SandboxPathResolver paths = new SandboxPathResolver(workspace.toString(), List.of());
         SessionManager sessions = new SessionManager(mock(MarkdownSessionStore.class));
         CodingAgent agent = mock(CodingAgent.class);
-        when(agent.chat(any(Session.class), anyString(), anyInt())).thenReturn("child summary");
+        when(agent.chat(any(Session.class), anyString(), anyInt(), isNull())).thenReturn("child summary");
 
         SubagentManager manager = new SubagentManager(singletonProvider(agent), sessions, props);
 
@@ -322,11 +323,11 @@ class SubagentTest {
                 toolFor(new BrowserTool(truncator), "browser_view"),
                 toolFor(new SubagentTool(manager), "delegate_task")};
 
-        MemoryTool memory = mock(MemoryTool.class);
-        when(memory.loadAllMemory()).thenReturn("");
+        DlcMemoryTools memory = mock(DlcMemoryTools.class);
+        when(memory.systemPrompt()).thenReturn("");
         AgentLoop loop = new AgentLoop(() -> tools,
                 paths, memory, props, "test", new AgnesRequestRateLimiter(),
-                new ApprovalManager(), mock(MarkdownSessionStore.class));
+                new ApprovalManager(), mock(MarkdownSessionStore.class), mock(org.springframework.ai.session.SessionService.class));
 
         OpenAiChatModel model = mock(OpenAiChatModel.class);
         when(model.getOptions()).thenReturn(OpenAiChatOptions.builder().model("test").build());

@@ -1,6 +1,6 @@
 # Polar - Local AI Cowork Agent
 
-本地 AI 办公助手，在终端中通过自然语言操作代码。所有文件操作在本地执行，仅 LLM 推理通过 API 调用。
+本地 AI 办公助手，在终端中通过自然语言操作代码。文件与桌面操作在本机执行。任务内容、工具结果和获准共享的桌面画面会发送到配置的模型服务。
 
 ---
 
@@ -18,8 +18,8 @@
 - 目标驱动循环：每轮重注入原始目标与成功判定契约，剩余预算实时可见
 - `polar exec --jsonl` 无交互执行模式
 - 有界的子 Agent 委派（独立会话、超时、取消）
-- 使用 Spring AI 2.1.0 GA 的 OpenAI Responses API；服务端需要提供 `/v1/responses`
-- 支持 Responses API 工具调用、流式推理以及可复用的专家子 Agent
+- 使用 Spring AI 2.1.1 GA 的 Chat Completions 接口，支持 `/v1/chat/completions`
+- 支持 Chat Completions 工具调用、流式推理以及可复用的专家子 Agent
 - 首次启动交互式配置，无需手动编辑配置文件
 
 
@@ -108,15 +108,15 @@ polar
   ║        DLC - Initial Setup           ║
   ╚══════════════════════════════════════╝
 
-  API Base URL [https://dashscope.aliyuncs.com/compatible-mode/v1]:
+  API Base URL [https://apihub.agnes-ai.com/v1]:
   API Key: ********
-  Model name [例如 qwen3.8-27b]:
+  Model name [agnes-3.0-flash]:
 
   Configuration saved!
 ```
 
 - 直接回车使用默认值；千问工作空间可填写 `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`
-- Base URL 是 `/v1` 前缀，DLC 会请求其下的 `/responses`
+- Base URL 是 `/v1` 前缀，DLC 会请求其下的 `/chat/completions`
 - API Key 输入时不显示明文
 - 向导还会询问子 Agent 的开关与限值，每项都带中文说明
 - 配置保存在 `~/.dlc/config.properties`（每个参数旁都有中文注释），下次启动自动加载
@@ -124,17 +124,19 @@ polar
 
 ### 常用 API 配置
 
-| 平台 | Responses API Base URL | 模型示例 |
+| 平台 | Chat Completions Base URL | 模型示例 |
 |------|------------------------|---------|
+| Agnes | `https://apihub.agnes-ai.com/v1` | `agnes-3.0-flash` |
 | 通义千问 | `https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1` | `qwen3.8-27b` |
-| OpenAI | `https://api.openai.com/v1` | 账户中可用的 Responses API 模型 |
+| OpenAI | `https://api.openai.com/v1` | 支持工具调用的 Chat Completions 模型 |
 
-其他服务需要明确支持 OpenAI Responses API，只有 Chat Completions 接口的服务不能直接使用。
+其他服务需要支持 OpenAI 兼容的流式 Chat Completions 和工具调用。
 
 ### 内置命令
 
 | 命令 | 说明 |
 |------|------|
+| `/computer <任务>` | 启动本地桌面操作，使用 voice 进行语音听写 |
 | `/config` | 重新配置 API 连接与子 Agent，立即生效 |
 | `/clear` | 清屏并清除对话历史 |
 | `/sessions` | 列出本地已持久化的会话 |
@@ -391,74 +393,42 @@ curl -s localhost:19869/api/session/cli/agents
 curl -s -XPOST localhost:19869/api/agent/7f3c1a20-9b4e-4c8d-a1f2-5e6d7c8b9a01/cancel
 ```
 
-### Responses API 历史回放兼容
+### Chat Completions 接入
 
-早期版本留下的会话里，部分历史工具调用没有 `itemId`。Responses API 会把这些调用重放成
-`function_call` 输入项，而某些兼容网关（如 agnes）要求该输入项必须带 `fc_` 前缀的 `id`，
-否则整条请求报 `400 ... data did not match any variant of untagged enum ResponseInput`。
-官方 OpenAI 网关在 `store=false` 下是按值重放、`id` 本就可选，伪造 id 反而可能触发
-`Item with id ... not found`，所以这个兼容处理**默认只对已知需要 id 的网关启用**。
+主对话、子 Agent、上下文压缩和记忆整理都使用流式 `POST /v1/chat/completions`。
+`base-url` 可填服务根地址、带 `/v1` 的前缀或完整接口地址。原来保存的 `/v1/responses` 会在运行时转换，
+无需删除 `~/.dlc/config.properties` 或历史会话。工具调用和结果通过 `tool_calls` 与 `tool_call_id` 配对。
+旧的 `replay-tool-call-id` 设置已停用。
 
-| 值 | 行为 |
-|----|------|
-| `auto`（默认） | 已知网关（agnes）每轮预补；其它网关先按原生形态发，只有遇到上述特定 400 才补 id 重试；仍失败再退回扁平文本重放 |
-| `always` | 每轮都补，适合确定需要 id 的网关，省掉一次失败请求 |
-| `never` | 完全不补，行为与旧版一致（400 后直接走文本重放）。官方 OpenAI 网关可用 |
-
-补出来的 id 只存在于**本次请求的消息副本**里：会话内存对象和 `.dlc/sessions/*.md` 都不会被改写，
-新会话本来就有真实 `itemId`，不受影响。三种配置方式：
-
-```properties
-# ~/.dlc/config.properties（/config 向导可交互设置，改完立即生效）
-replay-tool-call-id=auto
-```
+可通过 `/config` 设置连接，也可同时设置以下三个环境变量。旧版的
+`SPRING_AI_OPENAI_RESPONSES_BASE_URL` 和 `SPRING_AI_OPENAI_RESPONSES_MODEL` 仍可作为回退值。
 
 ```bash
-DLC_RESPONSES_REPLAY_TOOL_CALL_ID=never polar
+export SPRING_AI_OPENAI_CHAT_BASE_URL=https://apihub.agnes-ai.com/v1
+export SPRING_AI_OPENAI_CHAT_MODEL=agnes-3.0-flash
+export SPRING_AI_OPENAI_API_KEY="$AGNES_API_KEY"
 ```
 
-### 图片输入兼容（浏览器截图）
+图像以 `image_url` 发送。如果服务明确返回不支持图片的 400 错误，本轮会去掉图片重试。
+设置 `DLC_VISION=false` 可关闭图片上传，桌面任务仍会在本地截图作预览和状态校验。
 
-浏览器任务会把最新截图作为「文本 + 图片」的多 part `UserMessage` 注入，Spring AI 把它映射成
-Responses 的 `input_text` + `input_image` content 数组。部分兼容网关（如 agnes）会把 Responses
-输入转成 ChatCompletion 请求来校验，其校验器只建模文本类 part，图片 part 会变成
-`{'type':'unknown'}` 并导致 `400 ... validation errors for ChatCompletionRequest`。实测
-`input_image` / `image_url` / `input_file` 各种写法都被拒，无法靠换格式绕过。
+### 本地桌面操作
 
-处理与上面的 id 兼容同构，且同样只作用于本次 `Prompt` 的消息副本：
+在 Polar 交互终端输入以下命令，每次只授权一个任务。
 
-- 已知不支持的网关：本次请求直接剥掉附件，并在文本里说明「附件已省略，请改用 `get_text` /
-  accessibility snapshot 等文本类工具」，避免模型对着不存在的图片空转。
-- 未知网关：先按原生形态发送，只有遇到这个特定 400 才剥图重试；**官方 OpenAI 收到的请求字节不变**。
-- 扁平文本重放（`textReplay()`）也经过同一层净化，否则降级请求带着截图会再次触发同一个 400。
+```text
+/computer 打开计算器，算出 128 × 37，告诉我结果
+/computer 切换到备忘录，用标注指出新建按钮，不要点击
+/computer voice
+```
 
-内存 transcript 与 `.dlc/sessions/*.md` 都不改；要彻底不生成截图仍用现有的
-`DLC_VISION=false`（`/config` 里的 `vision-enabled`）。
-
-### Spring AI 2.1 适配
-
-版本号之外，循环接上了 2.1 GA 的三处框架能力，均只影响流式输出，不改 transcript 和会话文件：
-
-- **Message Parts 流式 reasoning**：Spring AI 2.1 把 `response.reasoning_text.delta` 发成 chunk 上的
-  partial `ReasoningPart`（`text()` 是增量），只有 summary 增量才写 `reasoningContent` metadata。循环
-  之前只读 metadata，所以 `REASONING` 事件恒为 0；现在直接消费 `ReasoningPart`（跳过 terminal chunk
-  里的 complete part，避免重复），metadata 路径保留为兜底。
-- **`FinishReasonCategory`**：Responses mapper 把 `incomplete_details.reason` 映射成
-  `LENGTH` / `CONTENT_FILTER`，循环据此区分「说完了」和「被截断 / 被过滤」：
-  - 无正文、无工具调用的回复不再静默 `TURN_COMPLETED`，先补问一次；仍为空则给用户明确提示。
-  - `TRUNCATED`（最大输出 token 用尽，含 reasoning 吃光预算、正文为空的情况）和 `FILTERED`
-    不重试，原因不会被同一个请求改变，直接在输出末尾提示。
-
-  提示只进事件流，不进 transcript，下一轮不会回放给模型。
-- **协议标记不再泄漏**：`[GOAL_DONE]` / `[GOAL_BLOCKED]` 可能跨 chunk 到达，流式层对
-  "可能是标记前缀"的尾部（如 `\n[`、`[GOAL_B`）暂缓下发，下一 token 判定后再决定丢弃或放出；
-  最终回复按同一规则补齐余量。客户端因此不会再在答案末尾看到 `[GOAL_DONE]`。
-
-其余 2.1 变更对本项目不适用或无需改动：项目不使用 `ChatMemory`（会话是自有的 Markdown store，
-且已持久化 `OpaquePayload` / `ReasoningPart`，加密推理回放不受影响）、不使用 MCP；工具调用限制
-（每工具 40 / 每轮 150，`spring.ai.tools.limits.*`）与 `requiresConfirmation` 只作用于
-`DefaultToolCallingManager` 的内部执行，而循环是显式驱动 `stream()` 并自己派发工具，受
-`TurnGuard` 的 `dlc.turn-max-tool-calls`（默认 0 = 不限）约束。
+- 每个桌面任务使用独立的临时会话，仅开放 `computer_window`、`computer_view`、`computer_action` 和 `computer_mark`。常规聊天、子 Agent、HTTP、WebSocket、企微和 exec 不注册桌面工具。
+- 预览前台窗口可见部分和控件信息，核对服务域名、敏感信息及遮挡窗口后再允许分享。窗口列表也需确认。每批动作单独确认，最多 10 个动作，单任务最多 60 个动作。画面变化时提前结束本批。双击 Esc 停止任务，确认框外移动鼠标可接管。
+- 支持多显示器、局部截图、元素引用、点击、滚动、拖拽、快捷键、文字粘贴和短时标注。截图默认最大宽度 1440，使用 JVM 参数 `-Ddlc.computer.max-width=1920` 调整。
+- 桌面画面保留在内存，桌面任务不写入 Polar 会话或长期记忆。模型提供商仍可能保留已发送内容。输入文字会临时占用系统剪贴板，剪贴板历史工具可能保留内容。密码框检查依赖应用的辅助功能支持，请手动处理口令、支付等敏感操作。
+- macOS 需要为启动终端授权辅助功能、屏幕录制。部分窗口操作还需要系统事件自动化权限。Windows 使用 PowerShell 和 UI Automation。Linux 仅支持 X11，需要 Python 3、pyatspi、wmctrl、xdotool 和 gtk-launch。不同缩放比例、全屏及自绘控件可能影响定位。
+- 可选的本地语音听写需要麦克风权限，以及指向 whisper.cpp 可执行文件和模型文件的 `DLC_WHISPER_BIN` 与 `DLC_WHISPER_MODEL`。停顿约一秒结束录音，最多 25 秒。核对文字并回车后才发送，清空取消。
+- 从项目根目录构建后可用 `java -jar target/dlc-0.1.0-SNAPSHOT.jar --spring.main.web-application-type=none` 启动交互终端。
 
 ### HTTP / WebSocket
 

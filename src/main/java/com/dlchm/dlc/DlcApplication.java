@@ -36,7 +36,12 @@ public class DlcApplication {
                         java.util.stream.Stream.of("--spring.main.web-application-type=none",
                                 "--dlc.channels.wecom.enabled=false"))
                 .toArray(String[]::new) : args;
-        ConfigurableApplicationContext context = SpringApplication.run(DlcApplication.class, applicationArgs);
+        SpringApplication app = new SpringApplication(DlcApplication.class);
+        // Preserve normal AWT display detection on interactive desktops.
+        if (!execMode && java.util.Arrays.stream(args).noneMatch("--dlc.cli.enabled=false"::equalsIgnoreCase)) {
+            app.setHeadless(java.awt.GraphicsEnvironment.isHeadless());
+        }
+        ConfigurableApplicationContext context = app.run(applicationArgs);
 
         if (execMode) {
             int exitCode = runExec(context, applicationArgs);

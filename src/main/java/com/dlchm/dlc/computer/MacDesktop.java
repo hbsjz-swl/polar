@@ -1,0 +1,216 @@
+package com.dlchm.dlc.computer;
+
+import com.sun.jna.*;
+import com.sun.jna.ptr.IntByReference;
+import com.sun.jna.ptr.PointerByReference;
+
+import java.awt.Rectangle;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/** AX Copy/Create results are owned by the caller. Array entries are borrowed. */
+final class MacDesktop implements Desktop {
+    interface AX extends Library {
+        byte AXIsProcessTrusted();
+
+        byte CGPreflightScreenCaptureAccess();
+
+        byte CGEventSourceKeyState(int source, short code);
+
+        Pointer AXUIElementCreateSystemWide();
+
+        int AXUIElementGetPid(Pointer element, IntByReference pid);
+
+        int AXUIElementSetMessagingTimeout(Pointer el, float seconds);
+
+        int AXUIElementCopyAttributeValue(Pointer el, Pointer name, PointerByReference value);
+
+        byte AXValueGetValue(Pointer value, int type, Pointer dest);
+
+        long AXValueGetTypeID();
+    }
+
+    interface CF extends Library {
+        Pointer CFStringCreateWithCString(Pointer allocator, String value, int encoding);
+
+        byte CFStringGetCString(Pointer s, byte[] bytes, long size, int encoding);
+
+        long CFStringGetTypeID();
+
+        long CFArrayGetTypeID();
+
+        long CFGetTypeID(Pointer ref);
+
+        long CFArrayGetCount(Pointer array);
+
+        Pointer CFArrayGetValueAtIndex(Pointer array, long i);
+
+        void CFRelease(Pointer ref);
+    }
+
+    private final AX ax = Native.load("ApplicationServices", AX.class);
+    private final CF cf = Native.load("CoreFoundation", CF.class);
+    private final Map<String, Pointer> names = new HashMap<>();
+    private static final int UTF8 = 0x08000100;
+
+    MacDesktop() {
+        if (ax.AXIsProcessTrusted() == 0 || ax.CGPreflightScreenCaptureAccess() == 0)
+            throw new IllegalStateException("请在系统设置 → 隐私与安全性中授权启动 Polar 的终端使用辅助功能和屏幕录制，然后重新启动");
+    }
+
+    public boolean escape() {
+        return ax.CGEventSourceKeyState(0, (short) 53) != 0;
+    }
+
+    public void close() {
+        names.values().forEach(cf::CFRelease);
+        names.clear();
+    }
+
+    private Pointer get(Pointer el, String key) {
+        if (el == null) return null;
+        Pointer name = names.computeIfAbsent(key, k -> cf.CFStringCreateWithCString(null, k, UTF8));
+        var value = new PointerByReference();
+        return ax.AXUIElementCopyAttributeValue(el, name, value) == 0 ? value.getValue() : null;
+    }
+
+    private void release(Pointer p) {
+        if (p != null) cf.CFRelease(p);
+    }
+
+    private String text(Pointer el, String key) {
+        Pointer value = get(el, key);
+        try {
+            byte[] b = new byte[512];
+            if (value == null
+                    || cf.CFGetTypeID(value) != cf.CFStringGetTypeID()
+                    || cf.CFStringGetCString(value, b, b.length, UTF8) == 0) return "";
+            return Native.toString(b, "UTF-8");
+        } finally {
+            release(value);
+        }
+    }
+
+    private Rectangle bounds(Pointer el) {
+        Pointer pos = get(el, "AXPosition"), size = get(el, "AXSize");
+        try (Memory pair = new Memory(16)) {
+            if (pos == null
+                    || size == null
+                    || cf.CFGetTypeID(pos) != ax.AXValueGetTypeID()
+                    || cf.CFGetTypeID(size) != ax.AXValueGetTypeID()
+                    || ax.AXValueGetValue(pos, 1, pair) == 0) return new Rectangle();
+            int x = (int) pair.getDouble(0), y = (int) pair.getDouble(8);
+            if (ax.AXValueGetValue(size, 2, pair) == 0) return new Rectangle();
+            return new Rectangle(x, y, (int) pair.getDouble(0), (int) pair.getDouble(8));
+        } finally {
+            release(pos);
+            release(size);
+        }
+    }
+
+    private int visited;
+    private long deadline;
+
+    private void walk(Pointer el, List<Element> elements, int depth) {
+        if (depth > 12 || ++visited > 300 || elements.size() >= 80 || System.nanoTime() > deadline)
+            return;
+        if ("AXSecureTextField".equals(text(el, "AXSubrole"))) return;
+        String role = text(el, "AXRole");
+        if (!List.of("AXGroup", "AXWindow", "AXSplitGroup", "AXScrollArea", "AXWebArea")
+                .contains(role)) {
+            String label = text(el, "AXTitle");
+            if (label.isEmpty()) label = text(el, "AXDescription");
+            Rectangle b = bounds(el);
+            if (!b.isEmpty()) elements.add(new Element(role, label, b));
+        }
+        Pointer children = get(el, "AXChildren");
+        try {
+            if (children == null || cf.CFGetTypeID(children) != cf.CFArrayGetTypeID()) return;
+            long count = Math.min(100, cf.CFArrayGetCount(children));
+            for (int i = 0; i < count && visited < 300 && System.nanoTime() < deadline; i++)
+                walk(cf.CFArrayGetValueAtIndex(children, i), elements, depth + 1);
+        } finally {
+            release(children);
+        }
+    }
+
+    public synchronized Window front(boolean elements) {
+        Pointer system = ax.AXUIElementCreateSystemWide();
+        Pointer app = null, window = null, focus = null;
+        try {
+            ax.AXUIElementSetMessagingTimeout(system, 0.4f);
+            app = get(system, "AXFocusedApplication");
+            window = get(app, "AXFocusedWindow");
+            focus = get(app, "AXFocusedUIElement");
+            IntByReference pid = new IntByReference();
+            if (window == null || ax.AXUIElementGetPid(app, pid) != 0)
+                throw new IllegalStateException("找不到前台窗口，请先激活目标应用");
+            boolean secure = "AXSecureTextField".equals(text(focus, "AXSubrole"));
+            var result = new ArrayList<Element>();
+            if (!secure && elements) {
+                visited = 0;
+                deadline = System.nanoTime() + 800_000_000L;
+                walk(window, result, 0);
+            }
+            return new Window(
+                    pid.getValue(),
+                    text(app, "AXTitle"),
+                    text(window, "AXTitle"),
+                    bounds(window),
+                    secure,
+                    result);
+        } finally {
+            release(focus);
+            release(window);
+            release(app);
+            release(system);
+        }
+    }
+
+    public String windows() throws Exception {
+        return Desktop.run(
+                "/usr/bin/osascript",
+                "-l",
+                "JavaScript",
+                "-e",
+                "ObjC.import('AppKit');"
+                    + " $.NSWorkspace.sharedWorkspace.runningApplications.js.filter(a=>a.activationPolicy==0).map(a=>a.processIdentifier+'"
+                    + " '+a.localizedName.js).join('\\n"
+                    + "')");
+    }
+
+    public void window(String command, String target) throws Exception {
+        if (command.equals("open")) {
+            Desktop.run("/usr/bin/open", "-a", target);
+        } else if (command.equals("activate")) {
+            Desktop.run(
+                    "/usr/bin/osascript",
+                    "-l",
+                    "JavaScript",
+                    "-e",
+                    "ObjC.import('AppKit');"
+                            + " $.NSRunningApplication.runningApplicationWithProcessIdentifier("
+                            + Integer.parseInt(target)
+                            + ").activateWithOptions(3)");
+        } else {
+            String script =
+                    switch (command) {
+                        case "minimize" ->
+                                "set value of attribute \"AXMinimized\" of front window to true";
+                        case "maximize" ->
+                                "set value of attribute \"AXFullScreen\" of front window to true";
+                        case "restore" ->
+                                "set value of attribute \"AXFullScreen\" of front window to false";
+                        default -> throw new IllegalArgumentException(command);
+                    };
+            Desktop.run(
+                    "/usr/bin/osascript",
+                    "-e",
+                    "tell application \"System Events\" to tell first application process whose"
+                            + " frontmost is true to "
+                            + script);
+        }
+    }
+}

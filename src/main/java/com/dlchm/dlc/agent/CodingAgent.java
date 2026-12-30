@@ -6,8 +6,8 @@ import com.dlchm.dlc.session.Session;
 import com.dlchm.dlc.session.MarkdownSessionStore;
 import com.dlchm.dlc.tools.DlcMemoryTools;
 import java.time.Duration;
-import org.springframework.ai.openai.responses.OpenAiResponsesChatModel;
-import org.springframework.ai.openai.responses.OpenAiResponsesChatOptions;
+import org.springframework.ai.openai.OpenAiChatModel;
+import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -24,7 +24,7 @@ public class CodingAgent {
     private final AgnesRequestRateLimiter rateLimiter;
     private final ApprovalManager approvalManager;
     private final MemoryDreamer dreamer;
-    private volatile OpenAiResponsesChatModel model;
+    private volatile OpenAiChatModel model;
     private volatile String baseUrl;
     private volatile String apiKey;
     private volatile String modelName;
@@ -35,9 +35,9 @@ public class CodingAgent {
                        org.springframework.ai.session.SessionService sessionService,
                        AgnesRequestRateLimiter rateLimiter,
                        org.springframework.beans.factory.ObjectProvider<MemoryDreamer> dreamProvider,
-                       @Value("${spring.ai.openai.responses.base-url}") String baseUrl,
+                       @Value("${spring.ai.openai.chat.base-url}") String baseUrl,
                        @Value("${spring.ai.openai.api-key}") String apiKey,
-                       @Value("${spring.ai.openai.responses.model}") String modelName) {
+                       @Value("${spring.ai.openai.chat.model}") String modelName) {
         this.rateLimiter = rateLimiter;
         this.approvalManager = approvalManager;
         this.loop = new AgentLoop(toolCallbacks, pathResolver, memoryTool, properties,
@@ -53,9 +53,9 @@ public class CodingAgent {
 
     /** /config changes the model connection without restarting the channels. */
     public synchronized void reloadConfig() {
-        String url = System.getProperty("spring.ai.openai.responses.base-url");
+        String url = System.getProperty("spring.ai.openai.chat.base-url");
         String key = System.getProperty("spring.ai.openai.api-key");
-        String name = System.getProperty("spring.ai.openai.responses.model");
+        String name = System.getProperty("spring.ai.openai.chat.model");
         if (url != null && !url.isBlank()) baseUrl = url;
         if (key != null && !key.isBlank()) apiKey = key;
         if (name != null && !name.isBlank()) modelName = name;
@@ -63,7 +63,7 @@ public class CodingAgent {
     }
 
     /** The model in use right now; replaced whenever {@code /config} changes the connection. */
-    public OpenAiResponsesChatModel currentModel() {
+    public OpenAiChatModel currentModel() {
         return model;
     }
 
@@ -95,7 +95,7 @@ public class CodingAgent {
     public Flux<StreamEvent> stream(Session session, String userMessage, int subagentDepth,
                                     String roleInstruction) {
         return Flux.create(sink -> {
-            OpenAiResponsesChatModel current = model;
+            OpenAiChatModel current = model;
             if (!sink.isCancelled()) {
                 sink.next(new StreamEvent(StreamEvent.Type.TURN_STARTED,
                         "{\"sessionId\":\"" + escape(session.getId()) + "\"}"));
@@ -112,7 +112,8 @@ public class CodingAgent {
                         // Memory consolidation counts user turns; it starts its own
                         // model requests, so it is queued only once the turn is over.
                         try {
-                            dreamer.onTurnCompleted(session, subagentDepth);
+                            if (!(session instanceof com.dlchm.dlc.computer.ComputerTurn))
+                                dreamer.onTurnCompleted(session, subagentDepth);
                         } catch (RuntimeException e) {
                             log.warn("Memory consolidation not scheduled: {}", e.getClass().getSimpleName());
                         }
@@ -150,22 +151,39 @@ public class CodingAgent {
         return result.toString();
     }
 
-    private OpenAiResponsesChatModel buildModel() {
-        String url = baseUrl.strip().replaceAll("/+$", "");
-        if (!url.endsWith("/v1")) url += "/v1";
-        var builder = OpenAiResponsesChatOptions.builder()
+    private OpenAiChatModel buildModel() {
+        return chatModel(baseUrl, apiKey, modelName, properties.getMaxCompletionTokens());
+    }
+
+    static String chatBaseUrl(String configured) {
+        String url = configured.strip().replaceAll("/+$", "");
+        var uri = java.net.URI.create(url);
+        if (uri.getHost() == null || !java.util.Set.of("https", "http").contains(uri.getScheme())
+                || uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getFragment() != null) {
+            throw new IllegalArgumentException("请填写有效的 HTTP(S) Chat Completions 服务地址前缀");
+        }
+        // Existing config files may contain either a full endpoint or the service root.
+        String path = uri.getRawPath();
+        if (path.endsWith("/responses") || path.endsWith("/chat/completions")) {
+            url = url.substring(0, url.length() - (path.endsWith("/responses") ? "/responses" : "/chat/completions").length());
+        }
+        return url.endsWith("/v1") ? url : url + "/v1";
+    }
+
+    static OpenAiChatModel chatModel(String baseUrl, String apiKey, String modelName, int maxTokens) {
+        String url = chatBaseUrl(baseUrl);
+        var builder = OpenAiChatOptions.builder()
                 .baseUrl(url)
                 .apiKey(apiKey)
                 .model(modelName)
                 .timeout(Duration.ofSeconds(180))
                 .maxRetries(0)
-                .reasoningEffort("low")
-                .parallelToolCalls(true)
+                .streamUsage(true)
                 .strict(false);
-        if (properties.getMaxCompletionTokens() > 0) {
-            builder.maxOutputTokens(properties.getMaxCompletionTokens());
+        if (maxTokens > 0) {
+            builder.maxCompletionTokens(maxTokens);
         }
-        return OpenAiResponsesChatModel.builder().options(builder.build()).build();
+        return OpenAiChatModel.builder().options(builder.build()).build();
     }
 
     private static String escape(String value) {

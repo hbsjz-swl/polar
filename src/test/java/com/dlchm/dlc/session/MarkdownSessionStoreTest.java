@@ -12,6 +12,7 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.ToolResponseMessage;
 import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.session.SessionEvent;
 
 class MarkdownSessionStoreTest {
     @TempDir
@@ -29,6 +30,8 @@ class MarkdownSessionStoreTest {
                 ToolResponseMessage.builder().responses(List.of(
                         new ToolResponseMessage.ToolResponse("c1", "read_file", "result"))).build()));
 
+        store.append(session.getId(), session.getHistory().stream()
+                .map(m -> SessionEvent.builder().sessionId(session.getId()).message(m).build()).toList());
         store.save(session);
         List<Message> restored = store.load(session.getId());
 
@@ -44,6 +47,8 @@ class MarkdownSessionStoreTest {
         MarkdownSessionStore store = new MarkdownSessionStore(temp.resolve("sessions"), new ObjectMapper());
         Session session = new Session("redact", "test", "local");
         session.replaceHistory(List.of(new UserMessage("api-key=super-secret-token")));
+        store.append(session.getId(), session.getHistory().stream()
+                .map(m -> SessionEvent.builder().sessionId(session.getId()).message(m).build()).toList());
         store.save(session);
         String markdown = java.nio.file.Files.readString(store.findFile("redact").orElseThrow());
         assertTrue(markdown.contains("api-key=[REDACTED]"));
