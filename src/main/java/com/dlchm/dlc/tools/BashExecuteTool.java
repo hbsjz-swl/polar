@@ -16,6 +16,18 @@ import org.springframework.ai.tool.annotation.ToolParam;
 
 public class BashExecuteTool {
 
+    // A following successful screenshot can mask a child crash in the shell exit code.
+    private static final java.util.regex.Pattern SEGFAULT = java.util.regex.Pattern.compile(
+            "(?im)^(?:[^\\r\\n]*?bash: )?(?:line \\d+: )?\\h*\\d+\\h+Segmentation fault(?:[: ]|$)");
+
+    static String shellResult(int exit, String output) {
+        if (exit == 0 && SEGFAULT.matcher(output).find()) {
+            return "Error: shell reported a segmentation fault before the last command. "
+                    + "Stop and check the crash report. Do not retry the script.\n" + output;
+        }
+        return "Exit code: " + exit + "\n" + output;
+    }
+
     private final SandboxPathResolver pathResolver;
     private final BashCommandSandbox commandSandbox;
     private final ToolOutputTruncator truncator;
@@ -36,6 +48,8 @@ public class BashExecuteTool {
 
     @Tool(name = "bash_execute", description = """
             Execute a shell command with a timeout, subject to sandbox restrictions.
+            Do not simulate keyboard/mouse input via ctypes. Use /computer for desktop actions.
+            Stop on native crashes. Never automate granting macOS permissions.
 
             The command runs in the host's shell — bash on macOS and Linux, PowerShell on \
             Windows — so write it in that syntax. The current platform is stated in the \
@@ -90,7 +104,7 @@ public class BashExecuteTool {
                 return truncator.truncate("Timed out after " + timeout + "s.\n" + output);
             }
             readerThread.join(1_000);
-            return truncator.truncate("Exit code: " + process.exitValue() + "\n" + output);
+            return truncator.truncate(shellResult(process.exitValue(), output.toString()));
         } catch (Exception e) {
             return "Error: " + e.getMessage();
         }

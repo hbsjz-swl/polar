@@ -17,7 +17,7 @@ public class ReadFileTool {
         this.files = FileSystemTools.builder().allowedDirectory(pathResolver.getWorkspaceRoot()).build();
     }
 
-    @Tool(name = "read_file", description = "Read file contents with line numbers. Supports offset and limit for large files.")
+    @Tool(name = "read_file", description = "View workspace PNG/JPEG images directly without a browser in agent chat (up to 5 MiB), or read text with line numbers. Supports offset and limit for large files.")
     public String readFile(
             @ToolParam(description = "File path relative to workspace") String filePath,
             @ToolParam(required = false, description = "Start line (1-based), default 1") Integer offset,

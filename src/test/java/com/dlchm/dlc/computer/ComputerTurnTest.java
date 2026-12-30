@@ -24,6 +24,8 @@ class ComputerTurnTest {
         volatile boolean esc;
         volatile Point pointer = new Point();
         int clicks, reviews;
+        final java.awt.datatransfer.Clipboard board = new java.awt.datatransfer.Clipboard("mock");
+        public java.awt.datatransfer.Clipboard clipboard() { return board; }
         List<String> events = new ArrayList<>();
 
         public boolean escape() {
@@ -130,6 +132,50 @@ class ComputerTurnTest {
 
     String view(ComputerTurn t) throws Exception {
         return t.view(null, null, null, null, null);
+    }
+
+    @Test
+    void chatClicksThenPastesAndSendsOnceUsingFreshFrames() throws Exception {
+        Fake chat = new Fake() {
+            String draft = "";
+            public Window front(boolean elements) {
+                return new Window(pid, "飞书", clicks == 0 ? "消息" : "小为",
+                        new Rectangle(0, 0, 800, 600), false,
+                        List.of(new Element("AXStaticText", "小为", new Rectangle(20, 80, 80, 40)),
+                                new Element("AXTextArea", draft, new Rectangle(300, 450, 200, 60))));
+            }
+            public void keyPress(int code) {
+                super.keyPress(code);
+                if (code == java.awt.event.KeyEvent.VK_V) {
+                    try {
+                        draft = (String) board.getData(java.awt.datatransfer.DataFlavor.stringFlavor);
+                    } catch (Exception ex) { throw new AssertionError(ex); }
+                }
+                if (code == java.awt.event.KeyEvent.VK_ENTER) events.add("sent:" + draft);
+            }
+        };
+        try (var t = new ComputerTurn("localhost", chat, chat)) {
+            var tools = new HashMap<String, ToolCallback>();
+            for (var tool : t.tools()) tools.put(tool.getToolDefinition().name(), tool);
+            var act = tools.get("computer_action");
+            assertTrue(view(t).contains("小为"));
+            assertTrue(act.call("""
+                    {"frameId":1,"actions":[{"type":"click","ref":"e1"}]}
+                    """).contains("title=小为"));
+            assertEquals(new Point(60, 100), chat.pointer);
+            assertTrue(act.call("""
+                    {"frameId":2,"actions":[{"type":"click","x":400,"y":480}]}
+                    """).contains("frame=3"));
+            assertEquals(new Point(400, 480), chat.pointer);
+            assertTrue(act.call("""
+                    {"frameId":3,"actions":[{"type":"type","text":"收到"}]}
+                    """).contains("AXTextArea 收到"));
+            assertTrue(act.call("""
+                    {"frameId":4,"actions":[{"type":"key","key":"ENTER"}]}
+                    """).contains("frame=5"));
+            assertEquals(2, chat.clicks);
+            assertEquals(List.of("sent:收到"), chat.events.stream().filter(e -> e.startsWith("sent:")).toList());
+        }
     }
 
     @Test

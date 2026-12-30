@@ -430,6 +430,7 @@ export SPRING_AI_OPENAI_API_KEY="$AGNES_API_KEY"
 /computer voice
 ```
 
+- 在本机交互终端输入“打开飞书，点击小为的会话，查看最新消息”等请求时，Polar 会提示选择模式。输入 y 切换到桌面模式，输入 n 使用普通对话，直接回车取消。也可以用 /computer 明确指定桌面任务。连续追问时请写清应用和联系人。
 - 每个桌面任务使用独立的临时会话，仅开放 `computer_window`、`computer_view`、`computer_action` 和 `computer_mark`。常规聊天、子 Agent、HTTP、WebSocket、企微和 exec 不注册桌面工具。
 - 预览前台窗口可见部分和控件信息，核对服务域名、敏感信息及遮挡窗口后再允许分享。窗口列表也需确认。每批动作单独确认，最多 10 个动作，单任务最多 60 个动作。画面变化时提前结束本批。双击 Esc 停止任务，确认框外移动鼠标可接管。
 - 支持多显示器、局部截图、元素引用、点击、滚动、拖拽、快捷键、文字粘贴和短时标注。截图默认最大宽度 1440，使用 JVM 参数 `-Ddlc.computer.max-width=1920` 调整。

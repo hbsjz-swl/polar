@@ -14,6 +14,14 @@ class BashCommandSandboxTest {
 
     private final BashCommandSandbox sandbox = new BashCommandSandbox();
 
+    @Test void blocksInlineNativeInputEvenWithASuccessfulTrailingCommand() {
+        for (String name : java.util.List.of("CGEventPost", "CGEventCreateKeyboardEvent", "CGEventCreateMouseEvent")) {
+            String command = "python3 <<'EOF'\nimport ctypes\nlib." + name + "(...)\nEOF\nscreencapture -x out.png && echo ok";
+            assertThrows(SandboxViolationException.class, () -> sandbox.validate(command));
+        }
+        assertFalse(sandbox.validate("python3 -c 'import ctypes; print(ctypes.sizeof(ctypes.c_void_p))'").requiresConfirmation());
+    }
+
     @Test void posixRootWipeIsBlocked() {
         assertThrows(SandboxViolationException.class, () -> sandbox.validate("rm -rf /"));
         assertThrows(SandboxViolationException.class, () -> sandbox.validate("rm -rf /*"));

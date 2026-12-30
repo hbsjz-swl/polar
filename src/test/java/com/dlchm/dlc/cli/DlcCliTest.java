@@ -4,6 +4,19 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 class DlcCliTest {
+    @Test void suggestsDesktopForChatActionsButNotEngineeringQuestions() {
+        String first = "看一下我的好友小为发的什么消息";
+        String next = "你要点开对话呀 看下他说的消息具体是什么 然后给他发送一条收到";
+        assertTrue(DesktopRequest.suggests(first, false));
+        assertTrue(DesktopRequest.suggests(next, true));
+        assertTrue(DesktopRequest.prompt(next, first).contains("小为"));
+        assertTrue(DesktopRequest.suggests("点击小为查看小为发给我的消息 并且给小为回复 收到", false));
+        assertFalse(DesktopRequest.suggests("如何实现飞书点击功能", false));
+        assertFalse(DesktopRequest.suggests("不要发送微信", true));
+        assertFalse(DesktopRequest.suggests("打开配置文件", false));
+        assertEquals("打开微信", DesktopRequest.prompt("打开微信", first));
+    }
+
 
     /**
      * The regression: the console printed only the first 500 characters of a failure,

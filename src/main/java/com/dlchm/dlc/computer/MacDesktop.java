@@ -17,6 +17,8 @@ final class MacDesktop implements Desktop {
 
         byte CGPreflightScreenCaptureAccess();
 
+        byte CGPreflightPostEventAccess();
+
         byte CGEventSourceKeyState(int source, short code);
 
         Pointer AXUIElementCreateSystemWide();
@@ -56,8 +58,13 @@ final class MacDesktop implements Desktop {
     private static final int UTF8 = 0x08000100;
 
     MacDesktop() {
-        if (ax.AXIsProcessTrusted() == 0 || ax.CGPreflightScreenCaptureAccess() == 0)
-            throw new IllegalStateException("请在系统设置 → 隐私与安全性中授权启动 Polar 的终端使用辅助功能和屏幕录制，然后重新启动");
+        var missing = new ArrayList<String>();
+        if (ax.AXIsProcessTrusted() == 0) missing.add("辅助功能（读取窗口）");
+        if (ax.CGPreflightPostEventAccess() == 0) missing.add("辅助功能（发送键鼠事件）");
+        if (ax.CGPreflightScreenCaptureAccess() == 0) missing.add("屏幕录制");
+        if (!missing.isEmpty())
+            throw new IllegalStateException("当前进程缺少 " + String.join("、", missing)
+                    + "。请在系统设置 → 隐私与安全性检查启动 Polar 的终端授权，完全退出该终端再重开。");
     }
 
     public boolean escape() {
@@ -122,6 +129,7 @@ final class MacDesktop implements Desktop {
                 .contains(role)) {
             String label = text(el, "AXTitle");
             if (label.isEmpty()) label = text(el, "AXDescription");
+            if (label.isEmpty() && "AXStaticText".equals(role)) label = text(el, "AXValue");
             Rectangle b = bounds(el);
             if (!b.isEmpty()) elements.add(new Element(role, label, b));
         }

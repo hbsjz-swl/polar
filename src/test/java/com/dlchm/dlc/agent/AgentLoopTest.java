@@ -31,6 +31,37 @@ import reactor.core.publisher.FluxSink;
 class AgentLoopTest {
     @TempDir Path workspace;
 
+    @Test void localImageGoesStraightToModelWithoutLaunchingChrome() throws Exception {
+        Path image = workspace.resolve("屏幕 1.png");
+        javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(2, 2, 1), "png", image.toFile());
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (String name : List.of("read_file", "browser_action")) {
+            Fixture f = fixture(name, "unexpected");
+            String actions = json.writeValueAsString(List.of(java.util.Map.of("action", "goto", "url", image.toUri().toASCIIString())));
+            String args = json.writeValueAsString(name.equals("read_file")
+                    ? java.util.Map.of("filePath", image.getFileName().toString()) : java.util.Map.of("actions", actions));
+            var call = new AssistantMessage.ToolCall("call-1", "function", name, args);
+            when(f.model.stream(any(Prompt.class))).thenReturn(
+                    Flux.just(response(AssistantMessage.builder().content("").toolCalls(List.of(call)).build())),
+                    Flux.just(answer("已查看图片")));
+            f.loop.run(f.session, "查看图片", f.sink, f.model, null);
+            verify(f.tool, never()).call(anyString(), any());
+            var requests = ArgumentCaptor.forClass(Prompt.class);
+            verify(f.model, times(2)).stream(requests.capture());
+            assertTrue(requests.getValue().getInstructions().stream()
+                    .anyMatch(m -> m instanceof UserMessage u && u.getMedia().size() == 1));
+        }
+    }
+
+    @Test void remoteImageAndLocalHtmlStillUseBrowser() throws Exception {
+        Fixture f = fixture("ok");
+        for (String url : List.of("https://example.com/a.png", "file:///tmp/demo.html")) {
+            assertNull(f.loop.localImagePath("browser_action", """
+                    {"actions":[{"action":"goto","url":"%s"}]}
+                    """.formatted(url)));
+        }
+    }
+
     @Test void transportRetryKeepsCompletedToolResultAndDoesNotRelaunchBrowser() {
         Fixture f = fixture("Chrome started successfully.");
         when(f.model.stream(any(Prompt.class))).thenReturn(

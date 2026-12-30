@@ -153,6 +153,7 @@ public class DlcCli {
             System.out.println(ANSI_DIM + "While a task runs: press ESC to stop it, or type a message and press Enter to queue it for the next turn." + ANSI_RESET);
             System.out.println();
 
+            String lastDesktop = null;
             while (true) {
                 String input;
                 try {
@@ -163,6 +164,8 @@ public class DlcCli {
 
                 if (input == null || input.isBlank()) continue;
                 String trimmed = input.trim();
+                String previousDesktop = lastDesktop;
+                lastDesktop = null;
 
                 if ("/quit".equalsIgnoreCase(trimmed) || "/exit".equalsIgnoreCase(trimmed)) {
                     System.out.println(ANSI_DIM + "Goodbye!" + ANSI_RESET);
@@ -279,6 +282,21 @@ public class DlcCli {
                 if (trimmed.equals("/computer") || trimmed.startsWith("/computer ")) {
                     computer(trimmed.substring(9).trim(), reader);
                     continue;
+                }
+                if (System.console() != null && System.getenv("SSH_CONNECTION") == null
+                        && System.getenv("SSH_TTY") == null && DesktopRequest.suggests(trimmed, previousDesktop != null)) {
+                    String choice;
+                    try {
+                        choice = reader.readLine("使用桌面模式查看窗口并操作键鼠？已授权应用可自动操作，截图可能发给模型。[y 切换 / n 普通对话 / 回车取消] ");
+                    } catch (UserInterruptException | EndOfFileException interrupted) {
+                        continue;
+                    }
+                    if ("y".equalsIgnoreCase(choice) || "yes".equalsIgnoreCase(choice)) {
+                        computer(DesktopRequest.prompt(trimmed, previousDesktop), reader);
+                        lastDesktop = trimmed;
+                        continue;
+                    }
+                    if (!"n".equalsIgnoreCase(choice)) continue;
                 }
                 processMessage(session, trimmed, reader);
             }

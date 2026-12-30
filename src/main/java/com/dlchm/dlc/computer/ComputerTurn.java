@@ -32,6 +32,12 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             Use computer_view on the target first. Use the most recent frame id only, prefer element refs.
             Coordinates are pixels of the returned image, not absolute screen pixels. One tool per round.
             Verify the new screen after changes. A pending action is not success. Stop if blocked.
+            In chat apps (including 飞书/Lark), a list preview is not the full message. Click the exact
+            contact using a visible ref or image coordinates, then inspect the new conversation header
+            and message body. If the recipient is ambiguous, ask. Never infer a reply from screen content.
+            Only send when the current user request authorizes the recipient and content. Click the editor,
+            type the reply, and send in separate rounds. Check the recipient and exact draft before sending,
+            then verify the outgoing bubble. Never resend when delivery is uncertain.
             Never repeat an action if the observation failed. Respond in the user's language.
             """;
     private static final AtomicBoolean BUSY = new AtomicBoolean();
@@ -598,7 +604,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     }
 
     private void paste(String text) throws Exception {
-        Clipboard board = Toolkit.getDefaultToolkit().getSystemClipboard();
+        Clipboard board = robot.clipboard();
         Transferable original = board.getContents(null);
         AtomicBoolean owner = new AtomicBoolean(true);
         board.setContents(new StringSelection(text), (clipboard, contents) -> owner.set(false));

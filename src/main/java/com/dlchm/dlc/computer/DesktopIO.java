@@ -10,6 +10,8 @@ interface DesktopIO {
 
     Point pointer();
 
+    java.awt.datatransfer.Clipboard clipboard();
+
     BufferedImage createScreenCapture(Rectangle area);
 
     void mouseMove(int x, int y);
@@ -30,6 +32,10 @@ interface DesktopIO {
     final class Local extends Robot implements DesktopIO {
         Local() throws AWTException {
             super();
+        }
+
+        public java.awt.datatransfer.Clipboard clipboard() {
+            return Toolkit.getDefaultToolkit().getSystemClipboard();
         }
 
         public Point pointer() {

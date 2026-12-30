@@ -36,7 +36,15 @@ public class BashCommandSandbox {
     );
 
     public ValidationResult validate(String command) {
-        String normalized = command.trim().toLowerCase();
+        String normalized = command.trim().toLowerCase(java.util.Locale.ROOT);
+        // A bad ctypes prototype can truncate a CGEventRef before Python can handle an error.
+        if (normalized.contains("ctypes") && (normalized.contains("cgeventpost")
+                || normalized.contains("cgeventcreatekeyboardevent")
+                || normalized.contains("cgeventcreatemouseevent"))) {
+            throw new SandboxViolationException("Blocked: unsafe ctypes keyboard/mouse events. "
+                    + "Do not retry via shell. Use /computer for desktop actions. "
+                    + "Ask the user to manage macOS permissions manually.");
+        }
         for (String b : BLACKLISTED) {
             if (normalized.contains(b)) {
                 throw new SandboxViolationException("Blocked: " + command);
