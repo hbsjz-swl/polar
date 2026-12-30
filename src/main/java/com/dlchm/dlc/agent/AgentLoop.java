@@ -188,7 +188,11 @@ public final class AgentLoop {
         // Render the cross-turn state into messages[0] on every request. The
         // compressor only rewrites messages[1..], so the goal, the user's
         // constraints and the observed facts can never be summarised away.
-        String system = computer != null ? ComputerTurn.GUIDE + GoalCompletion.instruction() : systemTemplate
+        String system = computer != null
+                ? ComputerTurn.GUIDE + GoalCompletion.instruction()
+                    + "\n本机当前时间：" + ZonedDateTime.now().format(TIME_FMT)
+                    + "\n" + computer.conversationContext()
+                : systemTemplate
                 .replace("{current_time}", ZonedDateTime.now().format(TIME_FMT))
                 .replace("{working_dir}", paths.getWorkspaceRoot().toString())
                 .replace("{agent_md}", agentMd == null ? "" : "\n\n## Project Rules\n" + agentMd)

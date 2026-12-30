@@ -5,9 +5,11 @@ import com.sun.jna.ptr.IntByReference;
 import com.sun.jna.ptr.PointerByReference;
 
 import java.awt.Rectangle;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /** AX Copy/Create results are owned by the caller. Array entries are borrowed. */
@@ -196,7 +198,7 @@ final class MacDesktop implements Desktop {
     // AXFocusedApplication can be absent while NSWorkspace still knows which app is active.
     // Bind AX to that PID, then require the same PID from the frontmost on-screen window.
     private int frontmostPid() throws Exception {
-        String value = Desktop.run("/usr/bin/osascript", "-l", "JavaScript", "-e",
+        String value = Desktop.run("查询前台应用", "/usr/bin/osascript", "-l", "JavaScript", "-e",
                 "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier");
         if (!value.matches("[1-9][0-9]{0,8}")) throw new IllegalStateException("无法验证前台进程");
         return Integer.parseInt(value);
@@ -256,6 +258,7 @@ final class MacDesktop implements Desktop {
 
     public String windows() throws Exception {
         return Desktop.run(
+                "查询正在运行的应用",
                 "/usr/bin/osascript",
                 "-l",
                 "JavaScript",
@@ -289,7 +292,7 @@ final class MacDesktop implements Desktop {
     @Override
     public Launch resolve(String name) {
         try {
-            String result = Desktop.run("/usr/bin/osascript", "-l", "JavaScript", "-e",
+            String result = Desktop.run("查找应用「" + name + "」", "/usr/bin/osascript", "-l", "JavaScript", "-e",
                     "function run(argv) { ObjC.import('AppKit');"
                     + "const p=$.NSWorkspace.sharedWorkspace.fullPathForApplication(argv[0]);"
                     + "return p.js+'\\n'+$.NSBundle.bundleWithPath(p).executablePath.js; }", name);
@@ -324,9 +327,19 @@ final class MacDesktop implements Desktop {
 
     public void window(String command, String target) throws Exception {
         if (command.equals("open")) {
-            Desktop.run("/usr/bin/open", "-a", target);
+            try {
+                Desktop.run("启动应用「" + target + "」", "/usr/bin/open", "-a", target);
+            } catch (Desktop.CommandFailure e) {
+                String detail = e.diagnostic().toLowerCase(Locale.ROOT);
+                if (detail.contains("unable to find application") || detail.contains("klsapplicationnotfounderr")
+                        || detail.contains("code=-10814"))
+                    throw new IOException("macOS 无法按「" + target + "」定位应用，无法据此确认它是否安装。"
+                            + "如要启动，请核对应用名称，或先从 Finder 打开再切换。", e);
+                throw e;
+            }
         } else if (command.equals("activate")) {
-            Desktop.run(
+            String result = Desktop.run(
+                    "切换到应用进程 " + target,
                     "/usr/bin/osascript",
                     "-l",
                     "JavaScript",
@@ -335,6 +348,7 @@ final class MacDesktop implements Desktop {
                             + " $.NSRunningApplication.runningApplicationWithProcessIdentifier("
                             + Integer.parseInt(target)
                             + ").activateWithOptions(3)");
+            if ("false".equals(result)) throw new IOException("macOS 未能激活目标应用，请确认应用仍在运行。");
         } else {
             String script =
                     switch (command) {
@@ -347,6 +361,7 @@ final class MacDesktop implements Desktop {
                         default -> throw new IllegalArgumentException(command);
                     };
             Desktop.run(
+                    "调整前台窗口（" + command + "）",
                     "/usr/bin/osascript",
                     "-e",
                     "tell application \"System Events\" to tell first application process whose"

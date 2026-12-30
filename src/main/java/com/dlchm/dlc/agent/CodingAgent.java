@@ -6,6 +6,10 @@ import com.dlchm.dlc.session.Session;
 import com.dlchm.dlc.session.MarkdownSessionStore;
 import com.dlchm.dlc.tools.DlcMemoryTools;
 import java.time.Duration;
+import java.util.List;
+import org.springframework.ai.chat.messages.SystemMessage;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.ai.openai.OpenAiChatModel;
 import org.springframework.ai.openai.OpenAiChatOptions;
 import org.springframework.ai.tool.ToolCallbackProvider;
@@ -65,6 +69,17 @@ public class CodingAgent {
     /** The model in use right now; replaced whenever {@code /config} changes the connection. */
     public OpenAiChatModel currentModel() {
         return model;
+    }
+
+    /** A routing decision uses the configured model without exposing any tools. */
+    public String classifyIntent(String instructions, String context) {
+        OpenAiChatModel current = model;
+        var options = current.getOptions().mutate().toolCallbacks(List.of())
+                .maxCompletionTokens(1500).timeout(Duration.ofSeconds(30)).build();
+        rateLimiter.acquire();
+        var response = new StreamingCallChatModel(current).call(
+                new Prompt(List.of(new SystemMessage(instructions), new UserMessage(context)), options));
+        return response == null || response.getResult() == null ? "" : response.getResult().getOutput().getText();
     }
 
     public MemoryDreamer dreamer() {

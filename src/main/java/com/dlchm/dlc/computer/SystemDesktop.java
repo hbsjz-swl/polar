@@ -71,11 +71,12 @@ final class SystemDesktop implements Desktop {
         }
     }
 
-    private static String powershell(String script) throws Exception {
+    private static String powershell(String operation, String script) throws Exception {
         String code =
                 "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);$ErrorActionPreference='Stop';"
                         + script;
         return Desktop.run(
+                operation,
                 System.getenv("SystemRoot") + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
@@ -165,8 +166,10 @@ final class SystemDesktop implements Desktop {
                 json.readTree(
                         win == null
                                 ? Desktop.run(
+                                        "读取前台窗口",
                                         "/usr/bin/python3", "-I", "-c", LINUX, elements ? "1" : "0")
                                 : powershell(
+                                        "读取前台窗口",
                                         WINDOWS.replace(
                                                         "HANDLE",
                                                         Long.toString(
@@ -189,8 +192,9 @@ final class SystemDesktop implements Desktop {
 
     public String windows() throws Exception {
         return win == null
-                ? Desktop.run("/usr/bin/wmctrl", "-lp")
+                ? Desktop.run("查询正在运行的窗口", "/usr/bin/wmctrl", "-lp")
                 : powershell(
+                        "查询正在运行的窗口",
                         "Get-Process | Where-Object MainWindowHandle | ForEach-Object"
                             + " {if($_.MainWindowHandle -ne 0){\"$($_.Id) $($_.ProcessName)\"}}");
     }
@@ -199,12 +203,14 @@ final class SystemDesktop implements Desktop {
         if ("open".equals(command)) {
             if (!target.matches("[a-zA-Z0-9][a-zA-Z0-9._-]*"))
                 throw new IllegalArgumentException("需要应用名称");
-            if (win == null) Desktop.run("/usr/bin/gtk-launch", target);
-            else powershell("Start-Process -FilePath '" + target + "'");
+            String operation = "启动应用「" + target + "」";
+            if (win == null) Desktop.run(operation, "/usr/bin/gtk-launch", target);
+            else powershell(operation, "Start-Process -FilePath '" + target + "'");
         } else if ("activate".equals(command)) {
             int pid = Integer.parseInt(target);
             if (win == null)
                 Desktop.run(
+                        "切换到应用进程 " + pid,
                         "/usr/bin/xdotool",
                         "search",
                         "--onlyvisible",
@@ -216,6 +222,7 @@ final class SystemDesktop implements Desktop {
                 long id =
                         Long.parseLong(
                                 powershell(
+                                        "查询应用进程 " + pid + " 的窗口",
                                         "(Get-Process -Id "
                                                 + pid
                                                 + ").MainWindowHandle.ToInt64()"));
@@ -232,9 +239,10 @@ final class SystemDesktop implements Desktop {
                         default -> throw new IllegalArgumentException(command);
                     });
         } else if ("minimize".equals(command))
-            Desktop.run("/usr/bin/xdotool", "getactivewindow", "windowminimize");
+            Desktop.run("最小化前台窗口", "/usr/bin/xdotool", "getactivewindow", "windowminimize");
         else
             Desktop.run(
+                    "调整前台窗口（" + command + "）",
                     "/usr/bin/wmctrl",
                     "-r",
                     ":ACTIVE:",

@@ -2,6 +2,7 @@ package com.dlchm.dlc.session;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -9,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.session.SessionEvent;
 import org.springframework.stereotype.Component;
 
 /**
@@ -88,6 +91,18 @@ public class SessionManager {
 
     public void save(Session session) {
         if (session != null) store.save(session);
+    }
+
+    /** Record a channel exchange completed outside the ordinary agent loop. */
+    public void recordMessages(Session session, List<Message> messages) {
+        synchronized (session) {
+            store.append(session.getId(), messages.stream()
+                    .map(message -> SessionEvent.builder().sessionId(session.getId()).message(message).build())
+                    .toList());
+            var history = new ArrayList<>(session.getHistory());
+            history.addAll(messages);
+            session.replaceHistory(history);
+        }
     }
 
     public void clear(String id) {

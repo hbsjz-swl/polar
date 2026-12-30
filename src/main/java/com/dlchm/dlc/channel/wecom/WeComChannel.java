@@ -11,6 +11,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -65,7 +67,7 @@ public class WeComChannel implements Channel {
         this.sessionManager = sessionManager;
         this.config = props.getChannels().getWecom();
         this.apiClient = new WeComApiClient(config.getCorpId(), config.getSecret());
-        this.desktop = WeComDesktop.local(config.getCorpId(), agent, this::sendStreamReply);
+        this.desktop = WeComDesktop.local(config.getCorpId(), agent, sessionManager, this::sendStreamReply);
     }
 
     @Override
@@ -220,7 +222,7 @@ public class WeComChannel implements Channel {
         if (desktop.handle(body, reqId, content, () -> {
             Disposable old = activeStreams.remove(userId);
             if (old != null) old.dispose();
-        })) return;
+        }, () -> privateSession(userId), (session, message) -> processAndReply(session, reqId, message, userId))) return;
         String chatType = body.path("chattype").asText("single");
 
         log.info("WeCom msg from {} ({}): {}", userId, chatType,
@@ -239,6 +241,13 @@ public class WeComChannel implements Channel {
 
         // 异步处理并流式回复
         processAndReply(session, reqId, content, userId);
+    }
+
+    private Session privateSession(String userId) {
+        var encoder = Base64.getUrlEncoder().withoutPadding();
+        String bot = encoder.encodeToString(config.getCorpId().getBytes(StandardCharsets.UTF_8));
+        String owner = encoder.encodeToString(userId.getBytes(StandardCharsets.UTF_8));
+        return sessionManager.getOrCreate("wecom-private:" + bot + ":" + owner, "wecom", userId);
     }
 
     private void processAndReply(Session session, String reqId, String userMessage, String userId) {

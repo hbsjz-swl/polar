@@ -4,9 +4,15 @@ import com.sun.jna.Platform;
 
 import java.awt.Rectangle;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** OS bindings used directly by Polar. Coordinates are logical screen units. */
 interface Desktop extends AutoCloseable {
@@ -54,24 +60,55 @@ interface Desktop extends AutoCloseable {
         return new SystemDesktop();
     }
 
-    static String run(String... argv) throws Exception {
-        Process p = new ProcessBuilder(argv).redirectError(ProcessBuilder.Redirect.DISCARD).start();
+    static String run(String operation, String... argv) throws Exception {
+        String helper = argv[0].replaceFirst("^.*[/\\\\]", "");
+        Process p;
+        try {
+            p = new ProcessBuilder(argv).start();
+        } catch (IOException e) {
+            throw new IOException(operation + "失败，无法启动系统工具 " + helper + "。", e);
+        }
         try {
             p.getOutputStream().close();
-            var output =
-                    java.util.concurrent.CompletableFuture.supplyAsync(
-                            () -> {
-                                try (var stream = p.getInputStream()) {
-                                    return stream.readNBytes(512 * 1024);
-                                } catch (IOException e) {
-                                    throw new java.io.UncheckedIOException(e);
-                                }
-                            });
-            if (!p.waitFor(8, TimeUnit.SECONDS) || p.exitValue() != 0)
-                throw new IOException("桌面接口不可用，请检查辅助功能授权、窗口及平台依赖");
-            return new String(output.get(2, TimeUnit.SECONDS), StandardCharsets.UTF_8).strip();
+            var output = readOutput(p.getInputStream(), 512 * 1024);
+            var errors = readOutput(p.getErrorStream(), 2048);
+            if (!p.waitFor(8, TimeUnit.SECONDS))
+                throw new IOException(operation + "超时，系统工具 " + helper + " 在 8 秒内没有退出。");
+            if (p.exitValue() != 0) {
+                String detail = errors.get(2, TimeUnit.SECONDS).replaceAll("[\\p{Cc}\\p{Cf}\\s]+", " ").strip();
+                if (detail.length() > 300) detail = detail.substring(0, 300) + "…";
+                throw new CommandFailure(operation, helper, p.exitValue(), detail);
+            }
+            return output.get(2, TimeUnit.SECONDS).strip();
+        } catch (ExecutionException | TimeoutException e) {
+            throw new IOException(operation + "失败，无法读取系统工具 " + helper + " 的输出。", e);
         } finally {
             if (p.isAlive()) p.destroyForcibly();
         }
+    }
+
+    private static CompletableFuture<String> readOutput(InputStream stream, int limit) {
+        return CompletableFuture.supplyAsync(() -> {
+            try (stream) {
+                byte[] bytes = stream.readNBytes(limit);
+                // Drain the rest so a noisy helper can still exit without blocking on its pipe.
+                stream.transferTo(OutputStream.nullOutputStream());
+                return new String(bytes, StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+    }
+
+    final class CommandFailure extends IOException {
+        private final String diagnostic;
+
+        CommandFailure(String operation, String helper, int code, String diagnostic) {
+            super(operation + "失败（" + helper + " 退出码 " + code + "）。"
+                    + (diagnostic.isBlank() ? "系统工具未提供错误详情。" : "系统诊断：" + diagnostic));
+            this.diagnostic = diagnostic;
+        }
+
+        String diagnostic() { return diagnostic; }
     }
 }
