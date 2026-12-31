@@ -6,6 +6,7 @@ import com.sun.jna.ptr.PointerByReference;
 
 import java.awt.Rectangle;
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -36,6 +37,10 @@ final class MacDesktop implements Desktop {
         int AXUIElementSetMessagingTimeout(Pointer el, float seconds);
 
         int AXUIElementCopyAttributeValue(Pointer el, Pointer name, PointerByReference value);
+
+        int AXUIElementPerformAction(Pointer element, Pointer action);
+
+        int AXUIElementSetAttributeValue(Pointer element, Pointer attribute, Pointer value);
 
         byte AXValueGetValue(Pointer value, int type, Pointer dest);
 
@@ -70,6 +75,36 @@ final class MacDesktop implements Desktop {
     private final CF cf = Native.load("CoreFoundation", CF.class);
     private final Map<String, Pointer> names = new HashMap<>();
     private static final int UTF8 = 0x08000100;
+    private record AppName(String bundle, String id) {}
+    private static final AppName WECHAT = new AppName("WeChat", "com.tencent.xinWeChat");
+    private static final AppName WECOM = new AppName("企业微信", "com.tencent.WeWorkMac");
+    private static final Map<String, AppName> APP_NAMES = Map.of(
+            "微信", WECHAT, "wechat", WECHAT, "企业微信", WECOM, "企微", WECOM, "wecom", WECOM);
+    private static final String RESOLVE_APP = """
+            function run(argv) {
+                ObjC.import('AppKit');
+                const [requested, bundleName, bundleId] = argv;
+                const ws = $.NSWorkspace.sharedWorkspace;
+                const paths = [
+                    bundleId && ObjC.unwrap(ws.URLForApplicationWithBundleIdentifier(bundleId).path),
+                    ObjC.unwrap(ws.fullPathForApplication(bundleName)),
+                    '/Applications/' + bundleName + '.app',
+                    '/System/Applications/' + bundleName + '.app',
+                    '/System/Applications/Utilities/' + bundleName + '.app',
+                    ObjC.unwrap($.NSHomeDirectory()) + '/Applications/' + bundleName + '.app'
+                ];
+                if (requested !== bundleName) paths.push(ObjC.unwrap(ws.fullPathForApplication(requested)));
+                for (const path of paths) {
+                    if (!path) continue;
+                    const bundle = $.NSBundle.bundleWithPath(path);
+                    if (bundleId && ObjC.unwrap(bundle.bundleIdentifier) !== bundleId) continue;
+                    const exe = ObjC.unwrap(bundle.executablePath);
+                    if (exe && $.NSFileManager.defaultManager.isExecutableFileAtPath(exe))
+                        return path + '\\n' + exe;
+                }
+                return '';
+            }
+            """;
 
     MacDesktop() {
         var missing = new ArrayList<String>();
@@ -143,6 +178,7 @@ final class MacDesktop implements Desktop {
                 .contains(role)) {
             String label = text(el, "AXTitle");
             if (label.isEmpty()) label = text(el, "AXDescription");
+            if (label.isEmpty() && !"AXStaticText".equals(role)) label = text(el, "AXHelp");
             if (label.isEmpty() && "AXStaticText".equals(role)) label = text(el, "AXValue");
             Rectangle b = bounds(el);
             if (!b.isEmpty()) elements.add(new Element(role, label, b));
@@ -181,7 +217,7 @@ final class MacDesktop implements Desktop {
                 Pointer item = cf.CFArrayGetValueAtIndex(list, i);
                 if (number(item, "kCGWindowLayer") != 0) continue;
                 if (number(item, "kCGWindowOwnerPID") != pid)
-                    throw new IllegalStateException("前台应用与屏幕窗口不一致，请激活目标窗口");
+                    throw new Desktop.FocusUnavailable("前台应用与屏幕窗口不一致");
                 Pointer value = entry(item, "kCGWindowBounds");
                 if (value == null || ax.CGRectMakeWithDictionaryRepresentation(value, rect) == 0) break;
                 Rectangle area = new Rectangle((int) rect.getDouble(0), (int) rect.getDouble(8),
@@ -189,7 +225,7 @@ final class MacDesktop implements Desktop {
                 if (area.isEmpty()) break;
                 return new Window(pid, app, "window-" + number(item, "kCGWindowNumber"), area, secure, List.of());
             }
-            throw new IllegalStateException("目标应用没有可见窗口，请展开窗口");
+            throw new Desktop.FocusUnavailable("目标应用没有可见窗口，请展开窗口");
         } finally {
             release(list);
         }
@@ -224,13 +260,19 @@ final class MacDesktop implements Desktop {
             window = get(app, "AXFocusedWindow");
             focus = get(app, "AXFocusedUIElement");
             boolean secure = "AXSecureTextField".equals(text(focus, "AXSubrole"));
+            Window serverWindow = null;
             if (window == null || bounds(window).isEmpty()) {
                 String name = text(app, "AXTitle");
                 if (name.isBlank()) name = ProcessHandle.of(pid.getValue()).flatMap(p -> p.info().command())
                         .map(path -> java.nio.file.Path.of(path).getFileName().toString()).orElse("");
-                return visibleWindow(pid.getValue(), name, secure);
+                serverWindow = visibleWindow(pid.getValue(), name, secure);
+                release(window);
+                window = get(app, "AXMainWindow");
+                // Some apps omit AXFocusedWindow. Only use the main AX window if it
+                // corresponds to the verified frontmost WindowServer surface.
+                if (window == null || !matchingSurface(bounds(window), serverWindow.bounds())) return serverWindow;
             }
-            if (workspaceFallback) {
+            if (workspaceFallback && serverWindow == null) {
                 Window visible = visibleWindow(pid.getValue(), text(app, "AXTitle"), secure);
                 if (!visible.bounds().intersects(bounds(window)))
                     throw new IllegalStateException("前台窗口位置不匹配，请重新观察");
@@ -240,6 +282,10 @@ final class MacDesktop implements Desktop {
                 visited = 0;
                 deadline = System.nanoTime() + 800_000_000L;
                 walk(window, result, 0);
+            }
+            if (serverWindow != null) {
+                return new Window(serverWindow.pid(), serverWindow.app(), serverWindow.title(),
+                        serverWindow.bounds(), secure, result);
             }
             return new Window(
                     pid.getValue(),
@@ -254,6 +300,11 @@ final class MacDesktop implements Desktop {
             release(app);
             release(system);
         }
+    }
+
+    private static boolean matchingSurface(Rectangle ax, Rectangle visible) {
+        return !ax.isEmpty() && Math.abs(ax.x - visible.x) <= 4 && Math.abs(ax.y - visible.y) <= 4
+                && Math.abs(ax.width - visible.width) <= 8 && Math.abs(ax.height - visible.height) <= 8;
     }
 
     public String windows() throws Exception {
@@ -275,6 +326,9 @@ final class MacDesktop implements Desktop {
         String bundle = executable.substring(executable.lastIndexOf('/', split) + 1, split);
         String binary = executable.substring(split + ".app/Contents/MacOS/".length());
         if (binary.contains("/")) return false;
+        AppName known = APP_NAMES.get(requested.toLowerCase(Locale.ROOT));
+        if (known != null && bundle.equalsIgnoreCase(known.bundle()) && binary.equalsIgnoreCase(known.bundle()))
+            return true;
         return bundle.equalsIgnoreCase(requested) || binary.equalsIgnoreCase(requested)
                 || ("飞书".equals(requested) && bundle.equalsIgnoreCase("Lark") && binary.equalsIgnoreCase("Feishu"));
     }
@@ -292,18 +346,114 @@ final class MacDesktop implements Desktop {
     @Override
     public Launch resolve(String name) {
         try {
-            String result = Desktop.run("查找应用「" + name + "」", "/usr/bin/osascript", "-l", "JavaScript", "-e",
-                    "function run(argv) { ObjC.import('AppKit');"
-                    + "const p=$.NSWorkspace.sharedWorkspace.fullPathForApplication(argv[0]);"
-                    + "return p.js+'\\n'+$.NSBundle.bundleWithPath(p).executablePath.js; }", name);
-            String[] lines = result.split("\\R");
-            if (lines.length == 2 && lines[0].startsWith("/") && lines[0].endsWith(".app")
-                    && lines[1].startsWith(lines[0] + "/Contents/MacOS/"))
-                return new Launch(lines[0], java.nio.file.Path.of(lines[1]));
+            Launch launch = installedApplication(name);
+            if (launch != null) return launch;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (Exception ignored) {
-            // Fall back to a single approval when Launch Services cannot resolve the name.
+            // An unresolved target can only receive one-time approval.
         }
         return Desktop.super.resolve(name);
+    }
+
+    static Launch installedApplication(String name) throws Exception {
+        AppName known = APP_NAMES.get(name.toLowerCase(Locale.ROOT));
+        String result = Desktop.run("查找应用「" + name + "」", "/usr/bin/osascript", "-l", "JavaScript", "-e",
+                RESOLVE_APP, name, known == null ? name : known.bundle(), known == null ? "" : known.id());
+        String[] lines = result.split("\\R");
+        if (lines.length != 2 || !lines[0].startsWith("/") || !lines[0].endsWith(".app")
+                || !lines[1].startsWith(lines[0] + "/Contents/MacOS/")) return null;
+        return new Launch(lines[0], Path.of(lines[1]));
+    }
+
+    @Override
+    public synchronized List<AppWindow> appWindows(long pid) throws Exception {
+        return inspectAppWindows(pid, null);
+    }
+
+    @Override
+    public synchronized void selectAppWindow(long pid, AppWindow target) throws Exception {
+        inspectAppWindows(pid, target);
+    }
+
+    @Override
+    public synchronized void closeAppWindow(Window target) throws Exception {
+        Pointer app = ax.AXUIElementCreateApplication(Math.toIntExact(target.pid()));
+        Pointer window = null, close = null;
+        if (app == null) throw new Desktop.FocusUnavailable("未找到需要关闭的应用窗口");
+        try {
+            ax.AXUIElementSetMessagingTimeout(app, .4f);
+            window = get(app, "AXFocusedWindow");
+            if (window == null || !matchingSurface(bounds(window), target.bounds()))
+                throw new Desktop.FocusUnavailable("需要关闭的窗口已改变，请先重新观察");
+            close = get(window, "AXCloseButton");
+            Pointer press = names.computeIfAbsent("AXPress", k -> cf.CFStringCreateWithCString(null, k, UTF8));
+            if (close == null || ax.AXUIElementPerformAction(close, press) != 0)
+                throw new IllegalStateException("当前窗口未提供可核验的关闭按钮");
+        } finally {
+            release(close);
+            release(window);
+            release(app);
+        }
+    }
+
+    private List<AppWindow> inspectAppWindows(long pid, AppWindow selected) throws Exception {
+        if (pid <= 0 || pid > Integer.MAX_VALUE) throw new IllegalArgumentException("应用进程号无效");
+        Pointer app = ax.AXUIElementCreateApplication((int) pid), windows = null;
+        if (app == null) throw new Desktop.FocusUnavailable("不能读取目标应用的窗口");
+        try {
+            ax.AXUIElementSetMessagingTimeout(app, .4f);
+            windows = get(app, "AXWindows");
+            if (windows == null || cf.CFGetTypeID(windows) != cf.CFArrayGetTypeID())
+                throw new Desktop.FocusUnavailable("目标应用未提供窗口列表");
+            List<AppWindow> available = new ArrayList<>();
+            Pointer match = null;
+            int total = (int) Math.min(24, cf.CFArrayGetCount(windows));
+            for (int i = 0; i < total; i++) {
+                Pointer candidate = cf.CFArrayGetValueAtIndex(windows, i);
+                Rectangle area = bounds(candidate);
+                if (area.isEmpty()) continue;
+                var choice = new AppWindow(text(candidate, "AXTitle"), area);
+                available.add(choice);
+                if (choice.equals(selected)) {
+                    if (match != null) throw new IllegalStateException("目标窗口不唯一，请重新观察");
+                    match = candidate;
+                }
+            }
+            if (selected == null) return List.copyOf(available);
+            if (match == null) throw new IllegalStateException("目标窗口已经变更，请重新列出同应用窗口");
+            Pointer raise = names.computeIfAbsent("AXRaise", k -> cf.CFStringCreateWithCString(null, k, UTF8));
+            Pointer focused = names.computeIfAbsent("AXFocusedWindow", k -> cf.CFStringCreateWithCString(null, k, UTF8));
+            if (ax.AXUIElementPerformAction(match, raise) != 0
+                    && ax.AXUIElementSetAttributeValue(app, focused, match) != 0)
+                throw new Desktop.FocusUnavailable("目标窗口无法被切换到前台");
+            return List.of();
+        } finally {
+            release(windows);
+            release(app);
+        }
+    }
+
+    @Override
+    public Path executableForPid(long pid) {
+        if (pid <= 0 || pid > Integer.MAX_VALUE) return null;
+        try {
+            String result = Desktop.run("核验应用进程 " + pid, "/usr/bin/osascript", "-l", "JavaScript", "-e",
+                    """
+                    function run(argv) {
+                        ObjC.import('AppKit');
+                        const pid = Number(argv[0]);
+                        const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+                        return app.processIdentifier === pid ? (ObjC.unwrap(app.executableURL.path) || '') : '';
+                    }
+                    """, Long.toString(pid));
+            if (result.startsWith("/") && result.lines().count() == 1) return Path.of(result);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+            // A window title alone cannot identify an executable for an app grant.
+        }
+        return null;
     }
 
     @Override

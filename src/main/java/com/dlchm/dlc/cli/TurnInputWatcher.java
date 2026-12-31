@@ -89,6 +89,7 @@ final class TurnInputWatcher {
     private final RawModeSource source;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final Queue<String> pending = new ConcurrentLinkedQueue<>();
+    private final java.util.function.Consumer<String> submitted;
     private final StringBuilder line = new StringBuilder();
 
     private Thread thread;
@@ -100,8 +101,17 @@ final class TurnInputWatcher {
         this(new TerminalRawMode(terminal));
     }
 
+    TurnInputWatcher(Terminal terminal, java.util.function.Consumer<String> submitted) {
+        this(new TerminalRawMode(terminal), submitted);
+    }
+
     TurnInputWatcher(RawModeSource source) {
+        this(source, message -> {});
+    }
+
+    private TurnInputWatcher(RawModeSource source, java.util.function.Consumer<String> submitted) {
         this.source = source;
+        this.submitted = submitted;
     }
 
     /** Adapts a JLine terminal to the narrow interface above. */
@@ -262,6 +272,7 @@ final class TurnInputWatcher {
             String message = line.toString().strip();
             line.setLength(0);
             if (message.isBlank()) return;
+            submitted.accept(message);
             pending.add(message);
             echo("\n" + AnsiSupport.ansi("2m") + "[已收到补充指令]" + AnsiSupport.ansi("0m") + "\n");
             return;

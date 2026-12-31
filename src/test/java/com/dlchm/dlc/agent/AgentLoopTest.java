@@ -31,6 +31,49 @@ import reactor.core.publisher.FluxSink;
 class AgentLoopTest {
     @TempDir Path workspace;
 
+    @Test void actualToolFeedbackCanReopenAnUnverifiedBlockedGoal() {
+        Fixture f = fixture("browser_action", "unused");
+        when(f.tool.call(anyString(), any())).thenReturn("当前只显示摘要，页面另有详情视图。", "详情已显示完整记录。");
+        when(f.model.stream(any(Prompt.class))).thenReturn(
+                Flux.just(toolCall("browser_action", "")),
+                Flux.just(answer("找不到完整记录。\n[GOAL_BLOCKED]")),
+                Flux.just(answer("{\"verdict\":\"continue\",\"check\":\"查看界面的详情视图\"}")),
+                Flux.just(response(AssistantMessage.builder().toolCalls(List.of(
+                        new AssistantMessage.ToolCall("next", "function", "browser_action", "{\"view\":\"details\"}"))).build())),
+                Flux.just(answer("已看到完整记录。\n[GOAL_DONE]")));
+
+        f.loop.run(f.session, "查看完整记录", f.sink, f.model, null);
+
+        var requests = ArgumentCaptor.forClass(Prompt.class);
+        verify(f.model, times(5)).stream(requests.capture());
+        var prompts = requests.getAllValues();
+        assertTrue(prompts.get(1).getInstructions().get(0).getText().contains("上一步工具反馈"));
+        assertTrue(prompts.get(1).getInstructions().stream().anyMatch(
+                m -> m instanceof org.springframework.ai.chat.messages.ToolResponseMessage tools
+                        && tools.getResponses().stream().anyMatch(r -> r.responseData().contains("页面另有详情视图"))));
+        assertTrue(instructionsText(prompts.get(2)).contains("找不到完整记录"));
+        assertTrue(instructionsText(prompts.get(3)).contains("查看界面的详情视图"));
+        verify(f.tool, times(2)).call(anyString(), any());
+    }
+
+    @Test void resolvedGoalGuidesExecutionWithoutReplacingTheUserMessage() {
+        Fixture f = fixture("unused");
+        String latest = "再试一次";
+        String resolved = "重新检查本机是否安装微信";
+        f.session.replaceHistory(List.of(new UserMessage("查黄金价格"), new AssistantMessage("尚未完成")));
+        when(f.model.stream(any(Prompt.class))).thenReturn(Flux.just(answer("已确认安装。")));
+
+        f.loop.run(f.session, latest, f.sink, f.model, null, null, resolved);
+
+        var requests = ArgumentCaptor.forClass(Prompt.class);
+        verify(f.model).stream(requests.capture());
+        var messages = requests.getValue().getInstructions();
+        assertTrue(messages.get(0).getText().contains(resolved));
+        assertEquals(latest, messages.get(messages.size() - 1).getText());
+        assertEquals(List.of("查黄金价格", latest), f.session.getHistory().stream()
+                .filter(UserMessage.class::isInstance).map(message -> message.getText()).toList());
+    }
+
     @Test void localImageGoesStraightToModelWithoutLaunchingChrome() throws Exception {
         Path image = workspace.resolve("屏幕 1.png");
         javax.imageio.ImageIO.write(new java.awt.image.BufferedImage(2, 2, 1), "png", image.toFile());

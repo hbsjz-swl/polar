@@ -2,8 +2,13 @@ package com.dlchm.dlc.computer;
 
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import javax.imageio.ImageIO;
 
 /** One generation of screen-local coordinates. Only visible elements get references. */
 record ScreenFrame(
@@ -38,7 +43,11 @@ record ScreenFrame(
     Point point(String ref, Integer x, Integer y) {
         if (ref != null && !ref.isBlank()) {
             var e = refs.get(ref);
-            if (e == null) throw new IllegalArgumentException("元素引用已失效");
+            if (e == null) throw new IllegalArgumentException("desktop_ref_not_found：元素引用不存在于画面 " + id
+                    + "，未执行任何动作。"
+                    + (refs.isEmpty()
+                            ? "这个画面没有元素编号。若截图中能核对目标，请省略 ref 并用图中的坐标；目标不清晰时先调用 computer_view 查看局部。"
+                            : "仅可用本画面列出的编号；看不清时先重新观察。"));
             return new Point((int) e.bounds().getCenterX(), (int) e.bounds().getCenterY());
         }
         if (x == null
@@ -66,6 +75,8 @@ record ScreenFrame(
                                 + "x"
                                 + image.getHeight()
                                 + "\n");
+        if (refs.isEmpty()) out.append("No accessibility element IDs are available for this frame. Do not invent a ref. "
+                + "When an image is provided, use its coordinates only after identifying the target; zoom with computer_view if needed.\n");
         refs.forEach(
                 (ref, e) -> {
                     Point p = point(ref, null, null);
@@ -81,6 +92,31 @@ record ScreenFrame(
                             .append('\n');
                 });
         return out.toString();
+    }
+
+    /** Divide the approved view into overlapping regions so small controls remain legible. */
+    static List<ComputerTurn.ObservationTile> inspectionTiles(BufferedImage raw) throws IOException {
+        int width = raw.getWidth(), height = raw.getHeight();
+        int w = (int) Math.ceil(width * .6), h = (int) Math.ceil(height * .6);
+        double scale = Math.min(1.75, Math.min(1120d / w, 850d / h));
+        var tiles = new ArrayList<ComputerTurn.ObservationTile>(4);
+        for (int y : new int[] {0, height - h}) {
+            for (int x : new int[] {0, width - w}) {
+                var tile = new BufferedImage(Math.max(1, (int) (w * scale)),
+                        Math.max(1, (int) (h * scale)), BufferedImage.TYPE_INT_RGB);
+                Graphics2D graphics = tile.createGraphics();
+                try {
+                    graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                    graphics.drawImage(raw, 0, 0, tile.getWidth(), tile.getHeight(), x, y, x + w, y + h, null);
+                } finally {
+                    graphics.dispose();
+                }
+                var encoded = new ByteArrayOutputStream();
+                ImageIO.write(tile, "jpg", encoded);
+                tiles.add(new ComputerTurn.ObservationTile(new Rectangle(x, y, w, h), encoded.toByteArray()));
+            }
+        }
+        return tiles;
     }
 
     static String clean(String value) {

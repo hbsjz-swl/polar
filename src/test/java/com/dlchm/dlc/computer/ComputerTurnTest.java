@@ -11,9 +11,11 @@ import org.springframework.ai.tool.ToolCallback;
 
 import java.awt.*;
 import java.awt.image.BufferedImage;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.List;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 class ComputerTurnTest {
@@ -121,6 +123,149 @@ class ComputerTurnTest {
         assertTrue(AppGrants.manage(dir, null).contains(app.id()));
         AppGrants.manage(dir, app.id());
         assertFalse(again.allows(app));
+    }
+
+    @Test
+    void verifiedExecutableFallbackOffersAnAppGrant(@org.junit.jupiter.api.io.TempDir Path dir)
+            throws Exception {
+        Path executable = Path.of(ProcessHandle.current().info().command().orElseThrow());
+        List<AppGrants.App> reviewed = new ArrayList<>();
+        Fake withPlatformIdentity = new Fake() {
+            @Override public Path executableForPid(long target) { return target == pid ? executable : null; }
+            @Override public AppGrants.Decision approve(String text, BufferedImage preview, AppGrants.App app,
+                                                        BooleanSupplier stopped) {
+                reviewed.add(app);
+                return app == null ? AppGrants.Decision.ONCE : AppGrants.Decision.TASK;
+            }
+        };
+        var grants = new AppGrants("https://test.local", dir);
+        try (var turn = new ComputerTurn("https://test.local", withPlatformIdentity, withPlatformIdentity, grants)) {
+            assertTrue(view(turn).contains("frame=1"));
+            assertEquals(List.of(grants.executable(executable)), reviewed);
+            assertTrue(turn.action(1, List.of(click)).contains("Executed 1/1"));
+            assertEquals(1, reviewed.size());
+            assertEquals("42 Notes", turn.window("list", null));
+            assertEquals(2, reviewed.size());
+            assertNull(reviewed.get(1));
+        }
+    }
+
+    @Test
+    void mouseMovementWhileFinishingApprovalDoesNotTriggerTakeover() throws Exception {
+        Fake approving = new Fake() {
+            volatile long panelClosed;
+            @Override public void afterPanel(long pid) { panelClosed = System.nanoTime(); }
+            @Override public Point pointer() {
+                if (panelClosed != 0) {
+                    long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - panelClosed);
+                    if (elapsed < 200) return new Point((int) (elapsed / 25) * 7, 0);
+                }
+                return super.pointer();
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", approving, approving)) {
+            assertTrue(view(turn).contains("frame=1"));
+            assertFalse(turn.stopped());
+            approving.pointer = new Point(88, 88);
+            for (int i = 0; i < 50 && !turn.stopped(); i++) Thread.sleep(10);
+            assertTrue(turn.stopped());
+            assertTrue(turn.stopReason().contains("检测到鼠标移动"));
+        }
+    }
+
+    @Test
+    void distinguishesTheRunningWeChatAndWeComApplications() {
+        String wechat = "/Applications/WeChat.app/Contents/MacOS/WeChat";
+        String wecom = "/Applications/企业微信.app/Contents/MacOS/企业微信";
+        assertTrue(MacDesktop.matchesApplication(wechat, "微信"));
+        assertTrue(MacDesktop.matchesApplication(wecom, "企微"));
+        assertFalse(MacDesktop.matchesApplication(wechat, "企微"));
+        assertFalse(MacDesktop.matchesApplication(wecom, "微信"));
+    }
+
+    @Test
+    void openCanReopenAWindowEvenWhenTheApplicationIsRunning() throws Exception {
+        Fake running = new Fake() {
+            @Override public long runningPid(String name) { return pid; }
+        };
+        try (var turn = new ComputerTurn("localhost", running, running)) {
+            turn.window("open", "Notes");
+            assertEquals(List.of("openNotes"), running.events);
+        }
+    }
+
+    @Test
+    void activationWithoutAVisibleTargetReportsHowToReopenIt() throws Exception {
+        Fake hidden = new Fake() {
+            @Override public long runningPid(String name) { return pid; }
+        };
+        hidden.changed = true;
+        try (var turn = new ComputerTurn("localhost", hidden, hidden)) {
+            String result = turn.window("activate", "Notes");
+            assertTrue(result.startsWith("Error: desktop_window_unavailable"), result);
+            assertTrue(result.contains("open"), result);
+            assertEquals(List.of("activate" + hidden.pid), hidden.events);
+        }
+    }
+
+    @Test
+    void windowSelectionIsScopedToThePreviouslyObservedApplication() throws Exception {
+        var main = new Desktop.AppWindow("Main", new Rectangle(0, 0, 800, 600));
+        Fake multiple = new Fake() {
+            @Override public List<AppWindow> appWindows(long appPid) {
+                assertEquals(pid, appPid);
+                return List.of(new AppWindow("Search", new Rectangle(10, 10, 1024, 720)), main);
+            }
+            @Override public void selectAppWindow(long appPid, AppWindow selected) {
+                assertEquals(pid, appPid);
+                assertEquals(main, selected);
+                events.add("selected");
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", multiple, multiple)) {
+            assertTrue(turn.window("app_windows", null).contains("w2 Main"));
+            multiple.changed = true;
+            assertThrows(IllegalArgumentException.class, () -> turn.window("select_window", "w2"));
+            multiple.changed = false;
+            assertTrue(turn.window("select_window", "w2").contains("Same-app window switch issued"));
+            assertEquals(List.of("selected"), multiple.events);
+        }
+    }
+
+    @Test
+    void nativeCloseUsesTheLatestVerifiedWindowRatherThanItsDisplayedTitle() throws Exception {
+        Fake closing = new Fake() {
+            @Override public void closeAppWindow(Window window) {
+                assertEquals(pid, window.pid());
+                assertEquals("demo", window.title());
+                events.add("close");
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", closing, closing)) {
+            assertThrows(IllegalArgumentException.class, () -> turn.window("close_window", "current"));
+            view(turn);
+            assertThrows(IllegalArgumentException.class, () -> turn.window("close_window", "other"));
+            assertEquals(List.of(), closing.events);
+            view(turn);
+            assertTrue(turn.window("close_window", "current").contains("verified auxiliary window"));
+            assertEquals(List.of("close"), closing.events);
+        }
+    }
+
+    @Test
+    void frameWithNoAccessibilityIdsDoesNotClickForAGuessedReference() throws Exception {
+        Fake visualOnly = new Fake() {
+            @Override public Window front(boolean elements) {
+                var w = super.front(elements);
+                return new Window(w.pid(), w.app(), w.title(), w.bounds(), false, List.of());
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", visualOnly, visualOnly)) {
+            assertTrue(view(turn).contains("No accessibility element IDs"));
+            assertTrue(assertThrows(IllegalArgumentException.class,
+                    () -> turn.action(1, List.of(click))).getMessage().contains("desktop_ref_not_found"));
+            assertEquals(0, visualOnly.clicks);
+        }
     }
 
     ComputerTurn turn() {
@@ -281,8 +426,45 @@ class ComputerTurnTest {
         try (var t = turn()) {
             view(t);
             io.switchOnApproval = true;
-            assertThrows(IllegalStateException.class, () -> t.action(1, List.of(click)));
+            var failure = assertThrows(IllegalStateException.class, () -> t.action(1, List.of(click)));
+            assertTrue(failure.getMessage().contains("等待 5 秒"));
+            assertTrue(t.stopped());
             assertEquals(0, io.clicks);
+        }
+    }
+
+    @Test
+    void transientPopupRestoresFreshFrameWithoutReplayingClicks() throws Exception {
+        Fake withPopup = new Fake() {
+            int popupPolls;
+            public void mouseRelease(int mask) {
+                super.mouseRelease(mask);
+                if (clicks == 1) popupPolls = 3;
+            }
+            public Window front(boolean elements) {
+                if (popupPolls > 0) {
+                    popupPolls--;
+                    return new Window(pid, "Notes", "Popup", new Rectangle(-1300, 80, 400, 350),
+                            false, List.of());
+                }
+                return super.front(elements);
+            }
+            public BufferedImage createScreenCapture(Rectangle area) {
+                assertEquals(0, popupPolls, "Do not capture the popup while waiting");
+                return super.createScreenCapture(area);
+            }
+        };
+        try (var t = new ComputerTurn("localhost", withPopup, withPopup)) {
+            assertTrue(view(t).contains("frame=1"));
+            String result = t.action(1, List.of(click, click));
+            assertTrue(result.contains("Executed 1/2"), result);
+            assertTrue(result.contains("焦点已恢复"), result);
+            assertTrue(result.contains("frame=2"), result);
+            assertFalse(t.stopped());
+            assertEquals(1, withPopup.clicks);
+            assertThrows(IllegalStateException.class, () -> t.action(1, List.of(click)));
+            assertTrue(t.action(2, List.of(click)).contains("Executed 1/1"));
+            assertEquals(2, withPopup.clicks);
         }
     }
 
@@ -300,6 +482,31 @@ class ComputerTurnTest {
                             "click", null, 1, 2, null, null, null, null, null, null);
             assertThrows(IllegalStateException.class, () -> t.action(1, List.of(xy)));
             assertThrows(IllegalArgumentException.class, () -> t.view(1, 0, 0, 5000, 5000));
+        }
+    }
+
+    @Test
+    void completionInspectionEnlargesTheApprovedViewWithoutAnotherCapture() throws Exception {
+        var tracked = new Fake() {
+            int captures;
+            @Override public BufferedImage createScreenCapture(Rectangle area) {
+                captures++;
+                return super.createScreenCapture(area);
+            }
+        };
+        try (var turn = new ComputerTurn("localhost", tracked, tracked)) {
+            assertTrue(turn.inspectionTiles().isEmpty());
+            view(turn);
+            int captures = tracked.captures;
+            assertTrue(turn.needsVisualDetail());
+            var tiles = turn.inspectionTiles();
+            assertEquals(4, tiles.size());
+            assertEquals(0, tiles.get(0).region().x);
+            assertTrue(tiles.get(3).region().x > 0 && tiles.get(3).region().y > 0);
+            assertTrue(tiles.stream().allMatch(tile -> tile.jpeg().length > 0));
+            assertEquals(captures, tracked.captures);
+            turn.invalidateObservation();
+            assertTrue(turn.inspectionTiles().isEmpty());
         }
     }
 

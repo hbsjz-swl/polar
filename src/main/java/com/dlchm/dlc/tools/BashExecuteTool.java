@@ -71,22 +71,22 @@ public class BashExecuteTool {
 
         int timeout = (timeoutOverride != null && timeoutOverride > 0)
                 ? Math.min(timeoutOverride, 300) : timeoutSeconds;
-        try {
+        Process process = null;
+        try (var scratch = RuntimeCache.shellScratch(pathResolver.getWorkspaceRoot())) {
             ProcessBuilder pb = new ProcessBuilder(ProcessIsolation.command(pathResolver.getWorkspaceRoot(), command));
             pb.directory(pathResolver.getWorkspaceRoot().toFile());
             // Playwright's driver creates temp artifacts before Chrome is launched.
             // Set all temp variables on the parent process, without changing HOME.
-            java.nio.file.Path tmp = pathResolver.getWorkspaceRoot().resolve(".dlc").resolve("tmp");
-            java.nio.file.Files.createDirectories(tmp);
             for (String key : java.util.List.of("TMPDIR", "TMP", "TEMP")) {
-                pb.environment().put(key, tmp.toString());
+                pb.environment().put(key, scratch.directory().toString());
             }
             pb.redirectErrorStream(true);
-            Process process = pb.start();
+            process = pb.start();
+            Process running = process;
 
             StringBuilder output = new StringBuilder();
             Thread readerThread = new Thread(() -> {
-                try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()))) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(running.getInputStream()))) {
                     char[] chunk = new char[4_096];
                     int count;
                     while ((count = reader.read(chunk)) != -1) {
@@ -105,7 +105,12 @@ public class BashExecuteTool {
             }
             readerThread.join(1_000);
             return truncator.truncate(shellResult(process.exitValue(), output.toString()));
+        } catch (InterruptedException e) {
+            ProcessIsolation.destroyTree(process);
+            Thread.currentThread().interrupt();
+            return "Error: shell command cancelled";
         } catch (Exception e) {
+            ProcessIsolation.destroyTree(process);
             return "Error: " + e.getMessage();
         }
     }

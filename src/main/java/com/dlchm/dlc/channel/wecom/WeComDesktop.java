@@ -1,6 +1,7 @@
 package com.dlchm.dlc.channel.wecom;
 
 import com.dlchm.dlc.agent.CodingAgent;
+import com.dlchm.dlc.agent.ConversationIntent;
 import com.dlchm.dlc.agent.StreamEvent;
 import com.dlchm.dlc.cli.DesktopRequest;
 import com.dlchm.dlc.computer.ComputerTurn;
@@ -36,7 +37,7 @@ final class WeComDesktop {
     private final String owner;
     private final CodingAgent agent;
     private final SessionManager sessions;
-    private final WeComIntent.Model model;
+    private final ConversationIntent.Model model;
     private final Reply reply;
     private final Factory factory;
     private final LinkedHashSet<String> seen = new LinkedHashSet<>();
@@ -63,7 +64,7 @@ final class WeComDesktop {
         });
     }
 
-    WeComDesktop(String owner, CodingAgent agent, SessionManager sessions, WeComIntent.Model model,
+    WeComDesktop(String owner, CodingAgent agent, SessionManager sessions, ConversationIntent.Model model,
                 Reply reply, Factory factory) {
         this.owner = owner;
         this.agent = agent;
@@ -123,15 +124,15 @@ final class WeComDesktop {
             String task = inputs.get(inputs.size() - 1);
             List<Message> history = run.session.getHistory();
             history.addAll(inputs.subList(0, inputs.size() - 1).stream().map(UserMessage::new).toList());
-            var context = WeComIntent.context(history);
-            WeComIntent.Decision decision;
+            var context = ConversationIntent.context(history);
+            ConversationIntent.Decision decision;
             try {
                 decision = run.explicit && inputs.size() == 1
-                        ? new WeComIntent.Decision(WeComIntent.Route.DESKTOP, null, null, null)
-                        : WeComIntent.resolve(model, context, task);
+                        ? new ConversationIntent.Decision(ConversationIntent.Route.DESKTOP, null, null, null)
+                        : ConversationIntent.resolve(model, context, task);
             } catch (Exception e) {
                 log.warn("WeCom intent classification failed: {}", e.getClass().getSimpleName());
-                decision = new WeComIntent.Decision(WeComIntent.Route.CLARIFY, null, null,
+                decision = new ConversationIntent.Decision(ConversationIntent.Route.CLARIFY, null, null,
                         "暂时无法判断这条消息对应哪个任务。请补充你要查的对象或应用，再试一次。");
             }
             synchronized (this) {
@@ -152,7 +153,7 @@ final class WeComDesktop {
         }
     }
 
-    private void startDesktop(Active run, String task, WeComIntent.Decision decision, WeComIntent.Context context) {
+    private void startDesktop(Active run, String task, ConversationIntent.Decision decision, ConversationIntent.Context context) {
         run.executing = true;
         String evidence = """
 

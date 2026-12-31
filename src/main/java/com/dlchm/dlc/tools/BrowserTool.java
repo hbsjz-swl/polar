@@ -103,13 +103,12 @@ public class BrowserTool {
                     if ((ownedChrome != null && ownedChrome.isAlive()) || BrowserCacheCleaner.inUse(profile)) {
                         return "Error: DLC Chrome is running but CDP is unavailable. Do not launch another browser or delete profile locks.";
                     }
-                    if (profile.equals(BrowserCacheCleaner.PROFILE)) BrowserCacheCleaner.prune();
                     String os = System.getProperty("os.name", "").toLowerCase();
                     String executable = os.contains("mac") ? findChromeMac()
                             : os.contains("win") ? findChromeWindows() : findChromeLinux();
                     if (executable == null) return "Error: Google Chrome is not installed.";
                     Files.createDirectories(profile);
-                    Path tmp = runtime.resolve("tmp");
+                    Path tmp = runtime.resolve("tmp/chrome");
                     Files.createDirectories(tmp);
                     Path startupLog = runtime.resolve("chrome-startup.log");
                     List<String> cmd = new ArrayList<>(List.of(executable,
@@ -191,7 +190,6 @@ public class BrowserTool {
         }
         for (int i = 0; i < 25; i++) {
             if (listTabsViaCdp() == null) {
-                if (profile.equals(BrowserCacheCleaner.PROFILE)) BrowserCacheCleaner.prune();
                 return null;
             }
             try {
@@ -284,8 +282,8 @@ public class BrowserTool {
             if (parsed == null || !parsed.isArray() || parsed.isEmpty() || parsed.size() > 20) {
                 return "Error: actions must be a JSON array with 1..20 actions.";
             }
-            Files.createDirectories(runtime.resolve("tmp"));
-            actionsFile = Files.createTempFile(runtime.resolve("tmp"), "dlc-actions-", ".json");
+            Files.createDirectories(runtime.resolve("worker-tmp"));
+            actionsFile = Files.createTempFile(runtime.resolve("worker-tmp"), "dlc-actions-", ".json");
             Files.writeString(actionsFile, actions, StandardCharsets.UTF_8);
         } catch (Exception e) {
             return "Error: Failed to write actions file: " + e.getMessage();
@@ -544,12 +542,12 @@ public class BrowserTool {
 
     private String runProcess(List<String> command) {
         Process process = null;
+        RuntimeCache.Scratch scratch = null;
         try {
+            scratch = RuntimeCache.scratch(runtime.resolve("worker-tmp"), "browser-", true);
             ProcessBuilder pb = new ProcessBuilder(command);
             pb.redirectErrorStream(true);
-            Path tmp = runtime.resolve("tmp");
-            Files.createDirectories(tmp);
-            setTemporaryEnvironment(pb, tmp);
+            setTemporaryEnvironment(pb, scratch.directory());
             pb.environment().put("PYTHONIOENCODING", "utf-8");
             process = pb.start();
             Process running = process;
@@ -608,6 +606,8 @@ public class BrowserTool {
         } catch (Exception e) {
             ProcessIsolation.destroyTree(process);
             return "Error: " + e.getMessage();
+        } finally {
+            if (scratch != null) scratch.close();
         }
     }
 
@@ -628,6 +628,5 @@ public class BrowserTool {
         rememberTabs();
         ProcessIsolation.destroyTree(ownedChrome);
         ownedChrome = null;
-        if (profile.equals(BrowserCacheCleaner.PROFILE)) BrowserCacheCleaner.prune();
     }
 }

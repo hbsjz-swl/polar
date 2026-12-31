@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -41,9 +42,30 @@ interface Desktop extends AutoCloseable {
     void window(String command, String target) throws Exception;
 
     record Launch(String target, java.nio.file.Path executable) {}
+    record AppWindow(String title, Rectangle bounds) {}
+
+    default List<AppWindow> appWindows(long pid) throws Exception {
+        throw new IllegalStateException("当前平台不支持读取单个应用的窗口");
+    }
+
+    default void selectAppWindow(long pid, AppWindow target) throws Exception {
+        throw new IllegalStateException("当前平台不支持切换单个应用的窗口");
+    }
+
+    default void closeAppWindow(Window target) throws Exception {
+        throw new IllegalStateException("当前平台不支持按窗口身份关闭窗口");
+    }
+
+    /** The foreground app and its visible window are temporarily out of sync. */
+    final class FocusUnavailable extends IllegalStateException {
+        FocusUnavailable(String message) { super("desktop_window_unavailable：" + message); }
+    }
 
     /** Return a PID only for a unique running application. Never expose the full list to the model. */
     default long runningPid(String name) { return 0; }
+
+    /** OS fallback when Java cannot report the executable for a known PID. */
+    default Path executableForPid(long pid) { return null; }
 
     default Launch resolve(String name) {
         return new Launch(name, null);

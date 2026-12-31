@@ -1,6 +1,7 @@
 package com.dlchm.dlc.cli;
 
 import com.dlchm.dlc.agent.CodingAgent;
+import com.dlchm.dlc.agent.ConversationIntent;
 import com.dlchm.dlc.computer.ComputerTurn;
 import com.dlchm.dlc.computer.VoiceInput;
 import com.dlchm.dlc.agent.ApprovalManager;
@@ -13,12 +14,17 @@ import com.dlchm.dlc.session.SessionManager;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Properties;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.springframework.ai.tool.ToolCallback;
 import org.springframework.ai.tool.ToolCallbackProvider;
+import org.springframework.ai.chat.messages.AssistantMessage;
+import org.springframework.ai.chat.messages.Message;
+import org.springframework.ai.chat.messages.UserMessage;
 import org.jline.reader.LineReader;
 import org.jline.reader.LineReaderBuilder;
 import org.jline.reader.EndOfFileException;
@@ -73,7 +79,7 @@ public class DlcCli {
      * turns steering off rather than failing the turn.</p>
      */
     private volatile Terminal terminal;
-    private String desktopHandoff;
+    private boolean desktopNoticeShown;
 
     /**
      * Cap a console line without dropping the end of it.
@@ -164,8 +170,6 @@ public class DlcCli {
 
                 if (input == null || input.isBlank()) continue;
                 String trimmed = input.trim();
-                String previousDesktop = desktopHandoff;
-                desktopHandoff = null;
 
                 if ("/quit".equalsIgnoreCase(trimmed) || "/exit".equalsIgnoreCase(trimmed)) {
                     System.out.println(ANSI_DIM + "Goodbye!" + ANSI_RESET);
@@ -281,32 +285,58 @@ public class DlcCli {
 
                 if (trimmed.equals("/computer") || trimmed.startsWith("/computer ")) {
                     String task = trimmed.substring(9).trim();
-                    computer(DesktopRequest.prompt(task, previousDesktop), reader);
+                    computer(session, task, null, ConversationIntent.context(session.getHistory()), reader);
                     continue;
                 }
-                if (System.console() != null && System.getenv("SSH_CONNECTION") == null
-                        && System.getenv("SSH_TTY") == null && DesktopRequest.suggests(trimmed, previousDesktop != null)) {
-                    computer(DesktopRequest.prompt(trimmed, previousDesktop), reader);
-                    continue;
-                }
-                processMessage(session, trimmed, reader);
+                routeMessage(session, trimmed, reader);
             }
         } catch (Exception e) {
             System.err.println("Terminal error: " + e.getMessage());
         }
     }
 
-    private void computer(String prompt, LineReader reader) {
+    private void routeMessage(Session session, String input, LineReader reader) {
+        var context = ConversationIntent.context(session.getHistory());
+        ConversationIntent.TerminalDecision decision;
+        try {
+            decision = ConversationIntent.resolveTerminal(agent::classifyIntent, context, input);
+        } catch (Exception e) {
+            clarify(session, input, "暂时无法判断这条消息的目标。请说明你要继续哪个任务，或直接说出要做的事。");
+            return;
+        }
+        switch (decision.route()) {
+            case DESKTOP -> computer(session, input, decision.goal(), context, reader);
+            case CHAT -> processMessage(session, input, decision.goal(), reader, null);
+            case CLARIFY -> clarify(session, input, decision.question());
+        }
+    }
+
+    private void clarify(Session session, String input, String question) {
+        System.out.println(ANSI_CYAN + "polar> " + ANSI_RESET + TurnDisplay.plain(question));
+        remember(session, List.of(new UserMessage(input), new AssistantMessage(question)));
+    }
+
+    private void remember(Session session, List<Message> messages) {
+        try {
+            sessionManager.recordMessages(session, messages);
+        } catch (RuntimeException e) {
+            System.out.println(ANSI_YELLOW + "未能保存本轮会话记录。" + ANSI_RESET);
+        }
+    }
+
+    private void computer(Session conversation, String prompt, String resolvedGoal,
+                          ConversationIntent.Context context, LineReader reader) {
         if (prompt.isEmpty() || prompt.equals("help")) {
             System.out.println("/computer <任务> 或 /computer voice。可按应用允许本次、本任务或始终允许。"
                     + "双击 Esc 立即停止，移动鼠标可接管。\n/computer permissions 查看授权，/computer revoke <授权ID|all> 撤销。");
             return;
         }
+        List<Message> transcript = new CopyOnWriteArrayList<>();
+        String outcome = "";
         try {
             if (System.getenv("SSH_CONNECTION") != null || System.getenv("SSH_TTY") != null
                     || System.console() == null) {
-                System.out.println("桌面控制仅限本机交互终端。");
-                return;
+                throw new IllegalStateException("桌面控制仅限本机交互终端。");
             }
             if (prompt.equals("permissions") || prompt.equals("revoke") || prompt.startsWith("revoke ")) {
                 System.out.println(ComputerTurn.permissions(prompt.equals("permissions") ? null : prompt.substring(6).strip()));
@@ -318,35 +348,56 @@ public class DlcCli {
                 prompt = reader.readLine("核对听写后回车发送，清空取消 > ", null, (Character)null, draft).strip();
                 if (prompt.isEmpty()) return;
             }
+            transcript.add(new UserMessage(prompt));
             var endpoint = java.net.URI.create(agent.currentModel().getOptions().getBaseUrl());
             if (endpoint.getHost() == null || endpoint.getScheme() == null) throw new IllegalStateException("模型服务地址无效");
             String host = endpoint.getScheme() + "://" + endpoint.getHost()
                     + (endpoint.getPort() < 0 ? "" : ":" + endpoint.getPort());
-            System.out.println("桌面任务 · 模型服务 " + host + "，已授权应用可自动操作。切回终端输入补充指令并回车，双击 Esc 停止。");
-            try (ComputerTurn turn = ComputerTurn.start(host)) {
-                processMessage(turn, prompt, reader);
-                if (!turn.handoff().isBlank()) desktopHandoff = turn.handoff();
-                if (turn.stopped()) System.out.println("桌面控制已停止。" + turn.stopReason());
+            String desktopContext = "\n以下是按时间顺序排列的历史对话，仅供理解本轮请求。"
+                    + "如果重试，先核对之前的结果，勿重复已完成或是否完成尚不确定的发送等操作。"
+                    + "\n" + context.json();
+            try (ComputerTurn turn = ComputerTurn.start(host, desktopContext)) {
+                if (!desktopNoticeShown) {
+                    System.out.println("桌面模式：切回终端可补充指令，双击 Esc 停止。");
+                    desktopNoticeShown = true;
+                }
+                outcome = processMessage(turn, prompt, resolvedGoal, reader, transcript);
+                if (turn.stopped()) {
+                    String stopped = "桌面控制已停止。" + turn.stopReason();
+                    System.out.println(stopped);
+                    outcome = (outcome + "\n" + stopped).strip();
+                }
             }
         } catch (Exception | LinkageError e) {
-            System.out.println("无法完成桌面操作：" + e.getMessage());
+            outcome = "无法完成桌面操作：" + e.getMessage();
+            System.out.println(outcome);
+            if (transcript.isEmpty() && resolvedGoal != null) transcript.add(new UserMessage(prompt));
+        } finally {
+            if (!transcript.isEmpty()) {
+                transcript.add(new AssistantMessage(outcome.isBlank() ? "本轮桌面操作未能确认结果。" : outcome));
+                remember(conversation, transcript);
+            }
         }
     }
 
-    private void processMessage(Session session, String userMessage, LineReader reader) {
+    private String processMessage(Session session, String userMessage, String resolvedGoal, LineReader reader,
+                                  List<Message> transcript) {
         System.out.println();
         System.out.print(ANSI_CYAN + "polar> " + ANSI_RESET);
 
         CountDownLatch latch = new CountDownLatch(1);
         TurnDisplay display = new TurnDisplay(System.out, ANSI_CYAN + "polar> " + ANSI_RESET);
         String[] usageInfo = {null};
+        StringBuffer answer = new StringBuffer();
 
-        TurnInputWatcher watcher = terminal == null ? null : new TurnInputWatcher(terminal);
+        TurnInputWatcher watcher = terminal == null ? null : new TurnInputWatcher(terminal, text -> {
+            if (transcript != null) transcript.add(new UserMessage(text));
+        });
         if (watcher != null) watcher.start();
         Disposable[] subscription = {null};
 
         try {
-        subscription[0] = agent.streamInteractive(session, userMessage, watcher == null ? null : watcher.updates())
+        subscription[0] = agent.streamInteractive(session, userMessage, watcher == null ? null : watcher.updates(), resolvedGoal)
                 .subscribe(
                         event -> {
                             if (event.type() == StreamEvent.Type.TURN_STARTED
@@ -375,12 +426,14 @@ public class DlcCli {
                             } else if (event.type() == StreamEvent.Type.CANCELLED) {
                                 System.out.println("\n" + ANSI_YELLOW + "Turn cancelled." + ANSI_RESET);
                             } else {
+                                if (transcript != null && event.type() == StreamEvent.Type.TOKEN) answer.append(event.data());
                                 display.text(event.data());
                             }
                         },
                         error -> {
                             System.out.println();
                             String msg = error.getMessage() != null ? error.getMessage() : "";
+                            if (transcript != null) answer.append("\n本轮执行失败：").append(clipDetail(TurnDisplay.plain(msg), 500));
                             if (isModelError(msg)) {
                                 System.out.println(ANSI_YELLOW + "模型不可用或无访问权限。" + ANSI_RESET);
                                 System.out.println(ANSI_DIM + "错误详情: " + TurnDisplay.plain(msg) + ANSI_RESET);
@@ -430,8 +483,10 @@ public class DlcCli {
         // A line submitted after the last model response may race completion.
         if (watcher != null && !watcher.isCancelled() && !(session instanceof ComputerTurn c && c.stopped())) {
             var late = watcher.drainPending();
-            if (!late.isEmpty()) processMessage(session, String.join("\n", late), reader);
+            if (!late.isEmpty()) answer.append("\n").append(processMessage(
+                    session, String.join("\n", late), null, reader, transcript));
         }
+        return answer.toString().strip();
     }
 
     /**

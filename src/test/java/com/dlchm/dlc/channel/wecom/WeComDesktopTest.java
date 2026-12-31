@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 import com.dlchm.dlc.agent.CodingAgent;
+import com.dlchm.dlc.agent.ConversationIntent;
 import com.dlchm.dlc.agent.StreamEvent;
 import com.dlchm.dlc.computer.ComputerTurn;
 import com.dlchm.dlc.session.MarkdownSessionStore;
@@ -27,7 +28,7 @@ class WeComDesktopTest {
     private final AtomicInteger opened = new AtomicInteger();
     private final BlockingQueue<String> finished = new LinkedBlockingQueue<>();
     private final BlockingQueue<String> ordinary = new LinkedBlockingQueue<>();
-    private final WeComIntent.Model model = mock(WeComIntent.Model.class);
+    private final ConversationIntent.Model model = mock(ConversationIntent.Model.class);
     private final AtomicReference<String> inherited = new AtomicReference<>();
     private final ObjectMapper json = new ObjectMapper();
     @TempDir Path workspace;
