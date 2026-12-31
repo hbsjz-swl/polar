@@ -305,8 +305,10 @@ public class DlcCli {
             return;
         }
         switch (decision.route()) {
-            case DESKTOP -> computer(session, input, decision.goal(), context, reader);
-            case CHAT -> processMessage(session, input, decision.goal(), reader, null);
+            case DESKTOP, BROWSER -> computer(session, input, decision.goal(), context, reader,
+                    decision.route() == ConversationIntent.Route.BROWSER);
+            case CHAT, HEADLESS -> processMessage(session, input, decision.goal(), reader, null,
+                    decision.route() == ConversationIntent.Route.HEADLESS);
             case CLARIFY -> clarify(session, input, decision.question());
         }
     }
@@ -326,6 +328,11 @@ public class DlcCli {
 
     private void computer(Session conversation, String prompt, String resolvedGoal,
                           ConversationIntent.Context context, LineReader reader) {
+        computer(conversation, prompt, resolvedGoal, context, reader, false);
+    }
+
+    private void computer(Session conversation, String prompt, String resolvedGoal,
+                          ConversationIntent.Context context, LineReader reader, boolean browser) {
         if (prompt.isEmpty() || prompt.equals("help")) {
             System.out.println("/computer <任务> 或 /computer voice。可按应用允许本次、本任务或始终允许。"
                     + "双击 Esc 立即停止，移动鼠标可接管。\n/computer permissions 查看授权，/computer revoke <授权ID|all> 撤销。");
@@ -357,11 +364,12 @@ public class DlcCli {
                     + "如果重试，先核对之前的结果，勿重复已完成或是否完成尚不确定的发送等操作。"
                     + "\n" + context.json();
             try (ComputerTurn turn = ComputerTurn.start(host, desktopContext)) {
+                if (browser) turn.usePersonalBrowser();
                 if (!desktopNoticeShown) {
                     System.out.println("桌面模式：切回终端可补充指令，双击 Esc 停止。");
                     desktopNoticeShown = true;
                 }
-                outcome = processMessage(turn, prompt, resolvedGoal, reader, transcript);
+                outcome = processMessage(turn, prompt, resolvedGoal, reader, transcript, false);
                 if (turn.stopped()) {
                     String stopped = "桌面控制已停止。" + turn.stopReason();
                     System.out.println(stopped);
@@ -381,7 +389,7 @@ public class DlcCli {
     }
 
     private String processMessage(Session session, String userMessage, String resolvedGoal, LineReader reader,
-                                  List<Message> transcript) {
+                                  List<Message> transcript, boolean headless) {
         System.out.println();
         System.out.print(ANSI_CYAN + "polar> " + ANSI_RESET);
 
@@ -397,7 +405,7 @@ public class DlcCli {
         Disposable[] subscription = {null};
 
         try {
-        subscription[0] = agent.streamInteractive(session, userMessage, watcher == null ? null : watcher.updates(), resolvedGoal)
+        subscription[0] = agent.streamInteractive(session, userMessage, watcher == null ? null : watcher.updates(), resolvedGoal, headless)
                 .subscribe(
                         event -> {
                             if (event.type() == StreamEvent.Type.TURN_STARTED
@@ -484,7 +492,7 @@ public class DlcCli {
         if (watcher != null && !watcher.isCancelled() && !(session instanceof ComputerTurn c && c.stopped())) {
             var late = watcher.drainPending();
             if (!late.isEmpty()) answer.append("\n").append(processMessage(
-                    session, String.join("\n", late), null, reader, transcript));
+                    session, String.join("\n", late), null, reader, transcript, false));
         }
         return answer.toString().strip();
     }

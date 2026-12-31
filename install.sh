@@ -27,6 +27,9 @@ elif command -v curl >/dev/null 2>&1 \
     && curl -fLsS --retry 2 --connect-timeout 15 \
         -o "$TEMP_DIR/dlc.jar" "$RELEASE_ASSET_URL"; then
     JAR_SOURCE="GitHub Release"
+elif [ -f "$APP_HOME/dlc.jar" ]; then
+    echo "  Error: Release download failed. Keeping the installed Polar JAR. Retry later or set DLC_LOCAL_JAR." >&2
+    exit 1
 elif [ -f "$SCRIPT_DIR/dlc.jar" ]; then
     cp "$SCRIPT_DIR/dlc.jar" "$TEMP_DIR/dlc.jar"
     JAR_SOURCE="legacy repository bootstrap"

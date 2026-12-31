@@ -53,7 +53,7 @@ class WeComDesktopTest {
     }
 
     private boolean handle(JsonNode event, String req, String text, Runnable stop) {
-        return router.handle(event, req, text, stop, () -> session, (s, msg) -> ordinary.add(msg));
+        return router.handle(event, req, text, stop, () -> session, (s, msg, headless) -> ordinary.add(msg));
     }
 
     private JsonNode body(String user, String type, String id) {
@@ -108,9 +108,9 @@ class WeComDesktopTest {
         var disabled = new WeComDesktop("", agent, sessions, model, (a,b,c,d) -> {},
                 (task, app, source, context) -> { throw new AssertionError(); });
         assertTrue(disabled.handle(body("owner","single","a"), "r", "查看飞书", () -> fail(),
-                () -> fail(), (s, msg) -> fail()));
+                () -> fail(), (s, msg, headless) -> fail()));
         assertFalse(disabled.handle(body("owner","single","b"), "r", "你好", () -> fail(),
-                () -> fail(), (s, msg) -> fail()));
+                () -> fail(), (s, msg, headless) -> fail()));
     }
 
     @Test void routesFollowUpUsingTheRestoredConversation() throws Exception {

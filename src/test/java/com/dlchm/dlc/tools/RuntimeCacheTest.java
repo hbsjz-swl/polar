@@ -14,6 +14,20 @@ import org.junit.jupiter.api.io.TempDir;
 class RuntimeCacheTest {
     @TempDir Path workspace;
 
+    @Test void finishedShellOnlyKeepsScratchThatHasContent() throws Exception {
+        var root = workspace.toRealPath();
+        Path empty, used;
+        try (var scratch = RuntimeCache.scratch(root, "shell-", false)) {
+            empty = scratch.directory();
+        }
+        assertFalse(Files.exists(empty));
+        try (var scratch = RuntimeCache.scratch(root, "shell-", false)) {
+            used = Files.writeString(scratch.directory().resolve("data"), "pending");
+        }
+        assertEquals("pending", Files.readString(used));
+        assertTrue(Files.exists(used.resolveSibling(".polar-cache-lease")));
+    }
+
     @Test void expiresOnlyFilesThatAreBothOldAndUnused() throws Exception {
         Path root = Files.createDirectory(workspace.resolve("cache"));
         Path expired = Files.writeString(root.resolve("expired.png"), "expired");

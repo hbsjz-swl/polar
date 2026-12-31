@@ -119,16 +119,22 @@ public class CodingAgent {
 
     public Flux<StreamEvent> streamInteractive(Session session, String userMessage,
                                                java.util.Queue<String> updates, String resolvedGoal) {
-        return stream(session, userMessage, ExecutionContext.subagentDepth(), null, updates, resolvedGoal);
+        return streamInteractive(session, userMessage, updates, resolvedGoal, false);
+    }
+
+    public Flux<StreamEvent> streamInteractive(Session session, String userMessage,
+                                               java.util.Queue<String> updates, String resolvedGoal, boolean headless) {
+        return stream(session, userMessage, ExecutionContext.subagentDepth(), null, updates, resolvedGoal, headless);
     }
 
     private Flux<StreamEvent> stream(Session session, String userMessage, int subagentDepth,
                                      String roleInstruction, java.util.Queue<String> updates) {
-        return stream(session, userMessage, subagentDepth, roleInstruction, updates, null);
+        return stream(session, userMessage, subagentDepth, roleInstruction, updates, null, false);
     }
 
     private Flux<StreamEvent> stream(Session session, String userMessage, int subagentDepth,
-                                     String roleInstruction, java.util.Queue<String> updates, String resolvedGoal) {
+                                     String roleInstruction, java.util.Queue<String> updates, String resolvedGoal,
+                                     boolean headless) {
         return Flux.create(sink -> {
             OpenAiChatModel current = model;
             if (!sink.isCancelled()) {
@@ -138,7 +144,7 @@ public class CodingAgent {
             var task = Schedulers.boundedElastic().schedule(() -> {
                 synchronized (session) {
                     try {
-                        ExecutionContext.run(session, subagentDepth,
+                        ExecutionContext.run(session, subagentDepth, headless,
                                 () -> loop.run(session, userMessage, sink, current, roleInstruction, updates, resolvedGoal));
                         if (!sink.isCancelled()) {
                             sink.next(new StreamEvent(StreamEvent.Type.TURN_COMPLETED, "{}"));

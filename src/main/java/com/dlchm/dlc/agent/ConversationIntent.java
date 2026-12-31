@@ -12,6 +12,17 @@ import org.springframework.ai.chat.messages.UserMessage;
 public final class ConversationIntent {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final int HISTORY_MESSAGES = 24;
+    private static final String WEB = """
+            For interactive websites, web searches and checking live online information use route
+            "browser" by default. It operates the user's existing signed-in desktop browser. A specifically
+            named browser is a desktop app. A native app task must stay in its app, even after a failure.
+            Use "headless" ONLY if the latest user explicitly requests a headless browser for this task.
+            Include "evidence" containing their exact affirmative request verbatim. Do not infer this
+            from Playwright, a request for automation, a negation, quoted examples, or a previous task.
+            These are additional JSON routes. For terminal requests include "goal" in either route.
+            {"route":"browser"}
+            {"route":"headless","evidence":"<exact quote>"}
+            """;
     private static final String INSTRUCTIONS = """
             Interpret the latest user message in this private conversation. Use the ordered history
             to resolve omitted references, dates, people, apps and earlier results. A newer request
@@ -22,7 +33,7 @@ public final class ConversationIntent {
             follow-up about that application clear, keep using it even when the latest message omits
             the app or contact. A web attempt by an assistant does not change the user's chosen app.
             Pick chat for answers based on existing information, unrelated conversation, or work
-            explicitly intended for the web or other ordinary tools. Pick clarify when a missing
+            with other ordinary tools. Pick clarify when a missing
             target makes it unsafe or impossible to choose. Do not guess a website for a local request.
 
             Return one JSON object and no prose:
@@ -44,7 +55,7 @@ public final class ConversationIntent {
             the user expressly made them standing preferences. Resolve only the references needed.
 
             Choose desktop to open, inspect or interact with a native app or local desktop window.
-            Choose chat for an ordinary answer, code, files, a requested website, or a read-only
+            Choose chat for an ordinary answer, code, files, or a read-only
             question about whether a program is installed. Do not launch an app just to answer
             whether it is installed. Browser automation is for web work the user actually requested.
             When the goal cannot be identified from the history, choose clarify instead of guessing.
@@ -57,7 +68,7 @@ public final class ConversationIntent {
             {"route":"clarify","question":"<one focused question in the user's language>"}
             """;
 
-    public enum Route { DESKTOP, CHAT, CLARIFY }
+    public enum Route { DESKTOP, BROWSER, HEADLESS, CHAT, CLARIFY }
 
     @FunctionalInterface
     public interface Model {
@@ -88,11 +99,16 @@ public final class ConversationIntent {
             Model model, Context context, String latest, String instructions) throws JsonProcessingException {
         String request = "{\"history\":" + context.json() + ",\"latest\":"
                 + JSON.createObjectNode().put("id", 0).put("text", limit(latest, 8000)) + "}";
-        String result = model.classify(instructions, request);
+        String result = model.classify(instructions + WEB, request);
         if (result == null || result.isBlank()) throw new IllegalArgumentException("Empty route");
         String json = result.strip().replaceFirst("^```(?:json)?\\s*", "")
                 .replaceFirst("\\s*```$", "");
-        return JSON.readTree(json);
+        JsonNode decision = JSON.readTree(json);
+        if ("headless".equals(decision.path("route").asText())) {
+            String quote = requiredText(decision, "evidence", 500);
+            if (!latest.contains(quote)) throw new IllegalArgumentException("Missing explicit headless request");
+        }
+        return decision;
     }
 
     public static TerminalDecision resolveTerminal(Model model, Context context, String latest)
@@ -100,6 +116,8 @@ public final class ConversationIntent {
         var decision = classify(model, context, latest, TERMINAL_INSTRUCTIONS);
         return switch (decision.path("route").asText()) {
             case "desktop" -> new TerminalDecision(Route.DESKTOP, requiredText(decision, "goal", 2000), null);
+            case "browser", "headless" -> new TerminalDecision("browser".equals(decision.path("route").asText())
+                    ? Route.BROWSER : Route.HEADLESS, decision.has("goal") ? requiredText(decision, "goal", 2000) : latest, null);
             case "chat" -> new TerminalDecision(Route.CHAT, requiredText(decision, "goal", 2000), null);
             case "clarify" -> new TerminalDecision(Route.CLARIFY, null, requiredText(decision, "question", 300));
             default -> throw new IllegalArgumentException("Invalid route");
@@ -110,6 +128,8 @@ public final class ConversationIntent {
         var decision = classify(model, context, latest, INSTRUCTIONS);
         return switch (decision.path("route").asText()) {
             case "chat" -> new Decision(Route.CHAT, null, null, null);
+            case "browser" -> new Decision(Route.BROWSER, null, null, null);
+            case "headless" -> new Decision(Route.HEADLESS, null, null, null);
             case "clarify" -> {
                 yield new Decision(Route.CLARIFY, null, null, requiredText(decision, "question", 300));
             }

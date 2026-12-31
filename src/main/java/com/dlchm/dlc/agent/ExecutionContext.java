@@ -16,6 +16,21 @@ public final class ExecutionContext {
         });
     }
 
+    static void run(Session session, int depth, boolean headless, Runnable action) {
+        State previous = CURRENT.get();
+        CURRENT.set(new State(session.getId(), depth, false, headless && depth == 0));
+        try { action.run(); }
+        finally {
+            if (previous == null) CURRENT.remove();
+            else CURRENT.set(previous);
+        }
+    }
+
+    public static boolean headlessRequested() {
+        State state = CURRENT.get();
+        return state != null && state.headless();
+    }
+
     public static <T> T call(Session session, int subagentDepth, Callable<T> action) {
         State previous = CURRENT.get();
         CURRENT.set(new State(session == null ? null : session.getId(), subagentDepth, false));
@@ -68,7 +83,7 @@ public final class ExecutionContext {
     public static <T> T withApprovalBypass(Callable<T> action) {
         State previous = CURRENT.get();
         State current = previous == null ? new State(null, 0, true)
-                : new State(previous.sessionId(), previous.subagentDepth(), true);
+                : new State(previous.sessionId(), previous.subagentDepth(), true, previous.headless());
         CURRENT.set(current);
         try {
             return action.call();
@@ -82,7 +97,9 @@ public final class ExecutionContext {
         }
     }
 
-    private record State(String sessionId, int subagentDepth, boolean approvalBypass) {}
+    private record State(String sessionId, int subagentDepth, boolean approvalBypass, boolean headless) {
+        State(String id, int depth, boolean bypass) { this(id, depth, bypass, false); }
+    }
 
     public record Snapshot(String sessionId, int subagentDepth, boolean approvalBypass) {}
 }

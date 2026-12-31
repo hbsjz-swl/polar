@@ -38,10 +38,19 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             Use open if not running or no window is visible. Do not list unrelated apps or inspect the terminal first.
             Use computer_view on the target first. Use the most recent frame id only, prefer element refs.
             Coordinates are pixels of the returned image, not absolute screen pixels. One tool per round.
-            Verify the new screen after changes. A pending action is not success. Stop if blocked.
+            Work in a loop: identify what remains of the user's goal, inspect the latest screen,
+            take one evidenced step, then check its effect. An unfamiliar interface is not a blocker.
+            Explore its visible navigation and reversible controls one at a time. Back out of wrong
+            paths before continuing. Never blindly repeat a click or a submission. Stop on verified
+            completion, user takeover, missing authorization or a genuine blocker.
             First check whether the requested target is already open. If its title matches, work inside its
             current pane instead of reopening or searching for it. In panes with sparse accessibility data,
             inspect the labeled visual details for relevant small controls, including icon-only buttons.
+            After a click, distinguish progress from an unrelated popup. If your click opened an irrelevant
+            temporary menu, dismiss it via its visible cancel control or Escape and verify it disappeared.
+            For a newly opened disposable window, verify it first, close only that window with close_window
+            target=current, then recheck app_windows and the original view. Switching away does not close it.
+            Never dismiss an approval, unsaved form, login or payment confirmation. Do not repeat the click.
             If the correct app shows an unrelated secondary window, use computer_window app_windows and
             select_window to switch within that app. Do not use the global running-app list for this.
             If the only window is a verified disposable secondary view such as read-only search results,
@@ -52,6 +61,10 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             In chat apps (including 飞书/Lark), a list preview is not the full message. Click the exact
             contact using a visible ref or image coordinates, then inspect the new conversation header
             and message body. If the recipient is ambiguous, ask. Never infer a reply from screen content.
+            When composing in a conversation with a service menu instead of an editor (including 公众号
+            and 服务号), inspect the ends of the bottom bar, especially the right edge, for a keyboard
+            or text-mode icon. Zoom with computer_view if small. Use only a visually verified toggle,
+            never a service menu item. Recheck the header and editable field after switching modes.
             Only send when the current user request authorizes the recipient and content. Click the editor,
             type the reply, and send in separate rounds. Check the recipient and exact draft before sending,
             then verify the outgoing bubble. Never resend when delivery is uncertain.
@@ -76,6 +89,21 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     private long listedWindowPid;
     private List<Desktop.AppWindow> listedWindows = List.of();
     private boolean appSelected;
+    private record Popup(Desktop.Window parent, Desktop.AppWindow child) {
+        boolean matches(Desktop.Window window) {
+            return parent.pid() == window.pid() && parent.app().equals(window.app()) && !window.secure()
+                    && child.equals(new Desktop.AppWindow(window.title(), window.bounds()));
+        }
+    }
+    private Popup pendingPopup;
+    private static final String POPUP_REVIEW = "请先观察新弹窗并结合用户目标判断用途。"
+            + "若是达成目标所需，调用 computer_window keep_popup，target=current。"
+            + "若确认误开且无未保存内容，调用 computer_window close_window，target=current。"
+            + "不确定或涉及授权、支付确认时停止，不要猜测。";
+
+    public synchronized String pendingWindowReview() {
+        return pendingPopup == null ? "" : "\n" + POPUP_REVIEW + "如看不到画面，先调用 computer_view。\n";
+    }
 
     public record ObservationTile(Rectangle region, byte[] jpeg) {}
     // A follow-up can refer to the prior desktop request. Never retain screenshots,
@@ -108,6 +136,23 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     private String inheritedApp;
     private String inheritedRequest;
     private String conversationContext = "";
+    private AppGrants.App personalBrowser;
+    private long browserPid;
+
+    public void usePersonalBrowser() throws Exception {
+        Desktop.Browser choice = desktop.personalBrowser();
+        browserPid = choice.pid();
+        personalBrowser = browserPid > 0 ? appForProcess(browserPid)
+                : grants.executable(desktop.resolve(choice.name()).executable());
+        if (personalBrowser == null) throw new IllegalStateException("无法核验日常浏览器，未切换到其他浏览器。");
+        conversationContext += "\n本轮使用用户的日常浏览器 " + choice.name()
+                + (browserPid > 0 ? "。首先用 computer_window activate，target=" + browserPid
+                        : "。首先用 computer_window open，target=" + choice.name())
+                + "，随后用 computer_view 观察现有窗口并核对网站。若需新查询或导航，请用 computer_window new_tab"
+                + " 保留原页面；地址栏未聚焦时用 computer_window address_bar。不要猜测标签或窗口按钮。"
+                + "确认地址栏已聚焦后再输入并核对，单独按 ENTER。"
+                + "不切换用户配置、不导出登录信息。账号不明确或需登录验证时先告知用户。";
+    }
 
     /** Only the owner-bound private WeCom channel uses this path. No persistent grants. */
     public static ComputerTurn startWeCom(String destination, String request) throws Exception {
@@ -235,7 +280,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
     }
 
     public synchronized boolean needsVisualDetail() {
-        return visual && frame != null && frame.refs().size() < 8;
+        return visual && frame != null && frame.refs().size() < 8
+                && frame.image().getWidth() >= 320 && frame.image().getHeight() >= 240;
     }
 
     public void stop() {
@@ -298,10 +344,13 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         synchronized (pointerLock) {
             checkPointer();
             check();
+            if (personalBrowser != null && (!personalBrowser.equals(app)
+                    || (target != null && browserPid > 0 && target.pid() != browserPid)))
+                throw new IllegalStateException("本轮只能操作已核验的日常浏览器，请先切回该窗口。");
             if (remoteRequest != null) {
                 if (app == null)
                     throw new IllegalStateException("企微未执行这次操作，因为无法核验目标应用的可执行文件。请核对应用名称，或先在本机启动该应用。");
-                if (!RemoteAppScope.includes(remoteRequest, app)
+                if (personalBrowser == null && !RemoteAppScope.includes(remoteRequest, app)
                         && !(RemoteAppScope.includes(inheritedApp, app) && RemoteAppScope.includes(inheritedRequest, app))) {
                     throw new IllegalStateException("企微未执行这次操作，因为目标应用不在本轮任务指定的范围内。请使用任务指定的应用。");
                 }
@@ -405,7 +454,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         return shared >= .75 * Math.min((double) previous.width * previous.height, (double) next.width * next.height);
     }
 
-    private Desktop.Window awaitFocus(Desktop.Window target, String progress) throws Exception {
+    private Desktop.Window awaitFocus(Desktop.Window target, String progress,
+                                      List<Desktop.AppWindow> beforeClick) throws Exception {
         invalidateObservation();
         long deadline = System.nanoTime() + FOCUS_WAIT_NANOS;
         String interruption = "未能核验当前前台窗口。";
@@ -427,8 +477,62 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         } while (System.nanoTime() < deadline);
         check();
         if (updatePending.getAsBoolean()) return null;
+        if (beforeClick != null && remaining > 0 && !target.title().isBlank()) {
+            var restored = resolveClickFocus(target, beforeClick);
+            if (restored != null) return restored;
+            check();
+            if (updatePending.getAsBoolean()) return null;
+        }
         stop(progress + "等待 5 秒后焦点仍未回到原窗口。" + interruption + "请切回目标窗口后再继续。");
         throw new IllegalStateException(stopReason());
+    }
+
+    private List<Desktop.AppWindow> snapshotWindows(long pid) throws InterruptedException {
+        try {
+            return List.copyOf(desktop.appWindows(pid));
+        } catch (InterruptedException | CancellationException e) {
+            throw e;
+        } catch (Exception unsupported) {
+            return List.of();
+        }
+    }
+
+    // Only a unique addition to an otherwise unchanged window list is a popup candidate.
+    static Desktop.AppWindow addedWindow(List<Desktop.AppWindow> before, List<Desktop.AppWindow> after) {
+        if (before.isEmpty() || after.size() != before.size() + 1) return null;
+        var added = new ArrayList<>(after);
+        for (var original : before) if (!added.remove(original)) return null;
+        var candidate = added.get(0);
+        return before.stream().anyMatch(w -> w.bounds().equals(candidate.bounds())) ? null : candidate;
+    }
+
+    private Desktop.Window resolveClickFocus(Desktop.Window target, List<Desktop.AppWindow> beforeClick)
+            throws InterruptedException {
+        try {
+            var current = front(false);
+            if (target.sameTarget(current)) return current;
+            if (current.pid() != target.pid() || !target.app().equals(current.app())) return null;
+            var original = new Desktop.AppWindow(target.title(), target.bounds());
+            var windows = snapshotWindows(target.pid());
+            if (Collections.frequency(windows, original) != 1) return null;
+            var added = addedWindow(beforeClick, windows);
+            // A newly opened surface still needs normal observation, approval and a model decision.
+            if (beforeClick.contains(original) && new Desktop.AppWindow(current.title(), current.bounds()).equals(added))
+                return current;
+            review("尝试切回刚才操作的窗口「" + ScreenFrame.clean(target.title()) + "」？",
+                    null, appForProcess(target.pid()), current);
+            verify(current);
+            if (updatePending.getAsBoolean()) return null;
+            remaining--;
+            desktop.selectAppWindow(target.pid(), original);
+            Thread.sleep(300);
+            var raised = front(false);
+            return !updatePending.getAsBoolean() && target.sameTarget(raised) ? raised : null;
+        } catch (InterruptedException | CancellationException e) {
+            throw e;
+        } catch (Exception unavailable) {
+            return null;
+        }
     }
 
     private Rectangle display(int index) {
@@ -475,21 +579,24 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         if (target != null && !sameSurface(target, w)) throw new FocusChanged(target);
         requireUsableWindow(w);
         int index = screen == null ? bestDisplay(w) : screen;
-        Rectangle area = w.bounds().intersection(display(index));
+        Rectangle visible = w.bounds().intersection(display(index));
+        Rectangle area = visible;
         if (x != null || y != null || width != null || height != null) {
-            if (x == null
-                    || y == null
-                    || width == null
-                    || height == null
-                    || !new Rectangle(area.width, area.height).contains(x, y, width, height))
-                throw new IllegalArgumentException("裁剪范围必须在可见窗口内");
-            area = new Rectangle(area.x + x, area.y + y, width, height);
+            if (visible.isEmpty()) throw new IllegalArgumentException("请选择窗口所在显示器");
+            if (x == null || y == null || width == null || height == null
+                    || x < 0 || y < 0 || x >= visible.width || y >= visible.height
+                    || width <= 0 || height <= 0 || width > visible.width || height > visible.height)
+                throw new IllegalArgumentException("可见窗口为 " + visible.width + "x" + visible.height
+                        + "，请从窗口左上角起算，指定窗口内的起点及不超过窗口尺寸的正宽高");
+            // Preserve the requested origin and never capture pixels beyond the visible window.
+            area = new Rectangle(visible.x + x, visible.y + y,
+                    Math.min(width, visible.width - x), Math.min(height, visible.height - y));
         }
         if (area.isEmpty() || (long) area.width * area.height > 35_000_000)
             throw new IllegalArgumentException("请选择窗口所在显示器或裁剪区域");
         verify(w);
         var screenshot = capture(area);
-        var next = ScreenFrame.create(++sequence, w, area, screenshot, maxWidth);
+        var next = ScreenFrame.create(++sequence, w, area, visible, screenshot, maxWidth);
         verify(w);
         String details = next.details();
         review(
@@ -513,8 +620,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                 + area.width
                 + "x"
                 + area.height
+                + " origin=" + (area.x - visible.x) + "," + (area.y - visible.y)
+                + " visible=" + visible.width + "x" + visible.height
                 + "\n"
-                + details;
+                + details
+                + (visual ? next.toolbarLandmarks() : "");
     }
 
     @Tool(
@@ -522,7 +632,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             description =
                     "Preview and share the visible foreground window and accessibility refs."
                             + " Optional zero-based display and optional crop x,y,width,height in"
-                            + " logical units relative to visible window.")
+                            + " logical units relative to visible window. Right/bottom overflow is clipped."
+                            + " Use the returned image's own coordinates for actions.")
     public synchronized String view(
             @ToolParam(required = false) Integer display,
             @ToolParam(required = false) Integer x,
@@ -530,11 +641,24 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             @ToolParam(required = false) Integer width,
             @ToolParam(required = false) Integer height)
             throws Exception {
+        if (pendingPopup != null) {
+            var actual = front(false);
+            var parent = pendingPopup.parent();
+            if (parent.sameTarget(actual)) {
+                var windows = snapshotWindows(parent.pid());
+                if (!windows.isEmpty() && windows.stream().noneMatch(w -> w.bounds().equals(pendingPopup.child().bounds()))) {
+                    pendingPopup = null;
+                    return "已核验弹窗消失，当前为原窗口。\n" + observe(display, x, y, width, height, parent);
+                }
+            }
+            if (!pendingPopup.matches(actual)) return "Skipped: 不能核验待处理弹窗，暂停后续操作。";
+            return POPUP_REVIEW + "\n" + observe(display, x, y, width, height, actual);
+        }
         Desktop.Window target = frame == null ? null : frame.window();
         try {
             return observe(display, x, y, width, height, target);
         } catch (FocusChanged e) {
-            Desktop.Window recovered = awaitFocus(e.target, "");
+            Desktop.Window recovered = awaitFocus(e.target, "", null);
             if (recovered == null) return "Skipped: user updated the task.";
             return "焦点已回到目标窗口。\n" + observe(display, x, y, width, height, recovered);
         }
@@ -544,6 +668,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             name = "computer_window",
             description =
                     "Commands: app_windows (only windows of the current app on macOS), select_window (w1, w2 etc. from app_windows),"
+                            + " new_tab (new lookup in the user's browser), address_bar (focus browser address field),"
+                            + " keep_popup (observed new window needed for the goal, target=current),"
                             + " close_window (only verified disposable secondary window; set target=current after computer_view),"
                             + " list (all running apps, not for switching within one app), activate (app name on macOS or numeric PID),"
                             + " open (app name), minimize, maximize, restore. Separate command and target:"
@@ -552,6 +678,27 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             throws Exception {
         check();
         ScreenFrame observed = frame;
+        if (pendingPopup != null) {
+            if (observed == null || !pendingPopup.matches(observed.window()))
+                throw new IllegalStateException("请用 computer_view 重新核验新弹窗。" + POPUP_REVIEW);
+            if ("keep_popup".equals(command) && "current".equals(target)) {
+                verify(observed.window());
+                pendingPopup = null;
+                invalidateObservation();
+                return "已保留与目标有关的窗口。请用 computer_view 重新核对当前界面后继续。";
+            }
+            if (!"close_window".equals(command) || !"current".equals(target))
+                throw new IllegalStateException(POPUP_REVIEW);
+        } else if ("keep_popup".equals(command)) {
+            throw new IllegalStateException("没有待核验的新弹窗，请根据当前画面继续。");
+        }
+        if ("new_tab".equals(command) || "address_bar".equals(command)) {
+            if (personalBrowser == null) throw new IllegalStateException("仅限本轮已核验的浏览器");
+            if (observed == null) throw new IllegalStateException("请先用 computer_view 观察浏览器窗口");
+            String key = (Platform.isMac() ? "META+" : "CTRL+") + ("new_tab".equals(command) ? "T" : "L");
+            return action(observed.id(), List.of(new Action("hotkey", null, null, null,
+                    null, null, null, key, null, null)));
+        }
         invalidateObservation();
         if ("app_windows".equals(command) || "select_window".equals(command)) return appWindow(command, target);
         listedWindows = List.of();
@@ -587,6 +734,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         Desktop.Window w = current ? front(false) : null;
         Desktop.Launch launch = command.equals("open") ? desktop.resolve(target) : null;
         long pid = current ? w.pid() : launch == null ? Long.parseLong(target) : 0;
+        if (browserPid > 0 && pid != 0 && browserPid != pid)
+            throw new IllegalArgumentException("请激活本轮已核验的浏览器进程 " + browserPid);
         var app = launch == null ? appForProcess(pid) : grants.executable(launch.executable());
         if (--remaining < 0) throw new IllegalStateException("动作预算已用完");
         review(
@@ -610,7 +759,8 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                 return activationWithoutWindow();
             }
         }
-        return "Window command issued. Verify with computer_view.";
+        return "Window command issued. Verify with computer_view."
+                + (personalBrowser == null ? "" : " 新查询请在观察后使用 computer_window new_tab。");
     }
 
     private static String activationWithoutWindow() {
@@ -664,6 +814,27 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         if (--remaining < 0) throw new IllegalStateException("动作预算已用完");
         desktop.closeAppWindow(target);
         Thread.sleep(300);
+        check();
+        var windows = snapshotWindows(target.pid());
+        if (pendingPopup != null) {
+            Desktop.Window parent = pendingPopup.parent();
+            if (windows.stream().anyMatch(w -> w.bounds().equals(target.bounds()))
+                    || Collections.frequency(windows, new Desktop.AppWindow(parent.title(), parent.bounds())) != 1)
+                return "尚未核验弹窗关闭且原窗口仍存在，请重新观察，勿连续关闭窗口。";
+            pendingPopup = null;
+            if (updatePending.getAsBoolean()) return "弹窗已关闭。用户已更新任务，后续操作已暂停。";
+            var restored = resolveClickFocus(parent, List.of());
+            if (restored == null || !parent.sameTarget(restored))
+                return "已确认弹窗关闭，尚未回到原窗口。请核对同应用窗口后再继续。";
+            return "已确认误开弹窗关闭，已回到原窗口。依据新画面继续，不要重复误操作。\n"
+                    + observe(null, null, null, null, null, restored);
+        }
+        if (!windows.isEmpty()) {
+            if (windows.stream().anyMatch(w -> w.bounds().equals(target.bounds())))
+                return "关闭结果尚未确认。请重新查看 app_windows，勿连续关闭窗口。";
+            return "Closed verified auxiliary window. 同应用窗口列表中已无该窗口，剩余 "
+                    + windows.size() + " 个。请重新观察并核对原目标，勿重复之前的动作。";
+        }
         return "The window close command was issued for the verified auxiliary window only. "
                 + "Reopen the named app if its main window is not visible, then verify the new view.";
     }
@@ -678,7 +849,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
             String text,
             String key,
             Integer amount,
-            Integer ms) {}
+            Integer ms) {
+        public Action {
+            if ("left_click".equals(type)) type = "click";
+        }
+    }
 
     static final Set<String> POINTER =
             Set.of("click", "right_click", "double_click", "move", "drag");
@@ -689,7 +864,11 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         for (Action a : actions) {
             if (a == null || a.type == null) throw new IllegalArgumentException("缺少动作");
             if (POINTER.contains(a.type)) {
-                f.point(a.ref, a.x, a.y);
+                Point point = f.point(a.ref, a.x, a.y);
+                if (!"move".equals(a.type) && f.window().elements().stream().anyMatch(
+                        e -> "AXCloseButton".equals(e.role()) && e.bounds().contains(point)))
+                    throw new IllegalArgumentException("这是关闭窗口按钮。仅在已核验可关闭的临时窗口时，"
+                            + "使用 computer_window close_window 和 target=current。切换窗口请用 app_windows 和 select_window。");
                 if ("drag".equals(a.type)) f.point(null, a.toX, a.toY);
             } else
                 switch (a.type) {
@@ -710,15 +889,17 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                         if (a.ms == null || a.ms < 0 || a.ms > 3000)
                             throw new IllegalArgumentException("等待范围 0–3000 ms");
                     }
-                    default -> throw new IllegalArgumentException("未知动作");
+                    default -> throw new IllegalArgumentException("未知动作，可用 click、double_click、right_click、"
+                            + "move、drag、scroll、type、key、hotkey 或 wait。");
                 }
         }
     }
 
     private ScreenFrame require(int id) {
         check();
-        if (frame == null || frame.id() != id)
-            throw new IllegalStateException("请先调用 computer_view 获取新画面");
+        if (frame == null) throw new IllegalStateException("请先调用 computer_view 获取新画面");
+        if (frame.id() != id) throw new IllegalStateException("画面 " + id + " 已失效，未执行动作。当前 frame="
+                + frame.id() + "，请重新观察并依据新画面定位，不能复用旧坐标。");
         return frame;
     }
 
@@ -735,6 +916,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                     """)
     public synchronized String action(int frameId, List<Action> actions) throws Exception {
         ScreenFrame f = require(frameId);
+        if (pendingPopup != null) return "Skipped: " + POPUP_REVIEW;
         validate(f, actions);
         if (!visual
                 && actions.stream()
@@ -770,6 +952,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         int done = 0;
         boolean reviewed = false;
         boolean inAction = false;
+        List<Desktop.AppWindow> beforeClick = null;
         try {
             review(summary.toString(), f.image(), appForProcess(f.window().pid()), f.window());
             reviewed = true;
@@ -779,6 +962,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                 return "Error: screen changed; no action taken. Observe again.";
             for (var a : actions) {
                 if (updatePending.getAsBoolean()) return "User updated the task. Executed " + done + "/" + actions.size();
+                if (a.type.endsWith("click")) beforeClick = snapshotWindows(f.window().pid());
                 verify(f.window());
                 if (updatePending.getAsBoolean()) return "User updated the task. Executed " + done + "/" + actions.size();
                 remaining--;
@@ -786,24 +970,28 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                 execute(f, a);
                 inAction = false;
                 done++;
-                if (settle(f) || !"wait".equals(a.type) && !"move".equals(a.type)) break;
+                if (settle(f, beforeClick != null) || !"wait".equals(a.type) && !"move".equals(a.type)) break;
             }
             if (updatePending.getAsBoolean()) return "User updated the task. Executed " + done + "/" + actions.size();
-            return "Executed "
-                    + done
-                    + "/"
-                    + actions.size()
-                    + ". "
-                    + observe(null, null, null, null, null, f.window());
+            String result = observeResult(f.window(), f.window(), beforeClick);
+            if (beforeClick != null && frame != null && f.window().sameTarget(frame.window())
+                    && f.area().equals(frame.area()) && ScreenFrame.difference(f.image(), frame.image()) < .001) {
+                result = "点击前后画面几乎未变。动作可能已生效，先核实结果，不要直接重复。"
+                        + "若目标未达成，检查局部控件或其他可逆入口。\n" + result;
+            }
+            return "Executed " + done + "/" + actions.size() + ". " + result;
         } catch (FocusChanged e) {
             String uncertain = inAction ? "中断时的动作可能已生效，请先核对。" : "";
             String progress = "Executed " + done + "/" + actions.size() + ". 焦点短暂离开，剩余动作已暂停。"
                     + uncertain;
-            Desktop.Window recovered = awaitFocus(e.target, "已完成 " + done + "/" + actions.size() + " 个动作。" + uncertain);
+            boolean afterClick = !inAction && done > 0 && actions.get(done - 1).type.endsWith("click");
+            Desktop.Window recovered = awaitFocus(e.target, "已完成 " + done + "/" + actions.size() + " 个动作。" + uncertain,
+                    afterClick ? beforeClick : null);
             if (recovered == null)
                 return progress + " 用户已更新任务。";
-            return progress + " 焦点已恢复。请按新画面继续当前目标，勿重复已执行的动作。\n"
-                    + observe(null, null, null, null, null, recovered);
+            return progress + (sameWindowAfterLayoutChange(e.target, recovered) ? " 焦点已恢复。" : "")
+                    + "请按新画面继续当前目标，勿重复已执行的动作。\n"
+                    + observeResult(e.target, recovered, afterClick ? beforeClick : null);
         } catch (CancellationException e) {
             throw e;
         } catch (Exception e) {
@@ -814,7 +1002,43 @@ public final class ComputerTurn extends Session implements AutoCloseable {
         }
     }
 
-    private boolean settle(ScreenFrame f) throws Exception {
+    private String observeResult(Desktop.Window parent, Desktop.Window current, List<Desktop.AppWindow> before)
+            throws Exception {
+        if (before != null && before.contains(new Desktop.AppWindow(parent.title(), parent.bounds()))) {
+            var added = addedWindow(before, snapshotWindows(parent.pid()));
+            if (added != null) {
+                var popup = new Popup(parent, added);
+                if (!popup.matches(current) && parent.sameTarget(current)) {
+                    review("核验本次点击后新增的窗口？", null, appForProcess(parent.pid()), parent);
+                    verify(parent);
+                    if (updatePending.getAsBoolean()) return "Skipped: user updated the task.";
+                    if (--remaining < 0) throw new IllegalStateException("动作预算已用完");
+                    try {
+                        desktop.selectAppWindow(parent.pid(), added);
+                    } catch (IllegalStateException unavailable) {
+                        // Some apps expose a temporary menu as an AX window that cannot take focus.
+                        if (!parent.sameTarget(front(false))) throw unavailable;
+                    }
+                    Thread.sleep(300);
+                    current = front(false);
+                }
+                if (parent.sameTarget(current)) {
+                    return "原窗口仍在前台。新增界面可能是临时菜单或已消失。先观察并判断用途，"
+                            + "若误开菜单，先收起再继续。不要关闭原窗口。\n"
+                            + observe(null, null, null, null, null, parent);
+                }
+                if (!popup.matches(current)) throw new IllegalStateException("未能核验新窗口，已暂停后续操作");
+                pendingPopup = popup;
+                return POPUP_REVIEW + "\n" + observe(null, null, null, null, null, current);
+            }
+        }
+        if (!sameWindowAfterLayoutChange(parent, current))
+            throw new IllegalStateException("无法再次核验新增窗口，请重新观察。");
+        String hint = before == null ? "" : "先检查新画面有无弹出菜单或浮层，若误开请先收起并确认消失，再继续。\n";
+        return hint + observe(null, null, null, null, null, current);
+    }
+
+    private boolean settle(ScreenFrame f, boolean click) throws Exception {
         BufferedImage prev = null;
         boolean changed = false;
         for (int i = 0; i < 7; i++) {
@@ -826,7 +1050,7 @@ public final class ComputerTurn extends Session implements AutoCloseable {
                     ScreenFrame.create(0, f.window(), f.area(), capture(f.area()), maxWidth)
                             .image();
             changed |= ScreenFrame.difference(now, f.image()) > .003;
-            if (prev != null && ScreenFrame.difference(now, prev) < .001) break;
+            if (prev != null && (!click || i >= 4) && ScreenFrame.difference(now, prev) < .001) break;
             prev = now;
         }
         return changed;

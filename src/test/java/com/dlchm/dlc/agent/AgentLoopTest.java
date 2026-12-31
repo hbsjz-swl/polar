@@ -179,6 +179,20 @@ class AgentLoopTest {
         verify(f.tool, never()).call(anyString(), any());
     }
 
+    @Test void missingStreamToolIdRetriesOnlyTheUnfinishedModelRequest() {
+        Fixture f = fixture("computer_action", "Executed 1/1. frame=7");
+        when(f.model.stream(any(Prompt.class))).thenReturn(
+                Flux.just(toolCall("computer_action", "")),
+                Flux.error(new IllegalStateException("Tool call id is missing")),
+                Flux.just(answer("已核实结果")));
+        f.loop.run(f.session, "查询", f.sink, f.model, null);
+        verify(f.tool, times(1)).call(eq("{}"), any());
+        var requests = ArgumentCaptor.forClass(Prompt.class);
+        verify(f.model, times(3)).stream(requests.capture());
+        assertTrue(requests.getValue().getInstructions().stream().anyMatch(m ->
+                m instanceof ToolResponseMessage t && t.getResponses().get(0).responseData().contains("frame=7")));
+    }
+
     @Test void largeStructuredFailureRemainsFailedAfterCompactionAndPersistence() throws Exception {
         String result = "{\"success\":false,\"final\":{\"main_text\":\"" + "text ".repeat(2000)
                 + "\"},\"error\":\"late failure\"}";

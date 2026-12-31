@@ -95,6 +95,39 @@ class ComputerTurnTest {
 
     final Fake io = new Fake();
 
+    @Test void browserSelectionIgnoresAutomatedInstancesAndHelpers() {
+        String chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+        assertEquals("Google Chrome", MacDesktop.browserName(chrome, new String[0]));
+        assertNull(MacDesktop.browserName(chrome, new String[] {"--headless=new"}));
+        assertNull(MacDesktop.browserName(chrome, new String[] {"--user-data-dir=/tmp/automation"}));
+        assertNull(MacDesktop.browserName(chrome, new String[] {"--type=renderer"}));
+        assertNull(MacDesktop.browserName("/tmp/Chrome.app/Contents/MacOS/Chrome", new String[0]));
+        assertEquals("Safari", MacDesktop.browserName("/Applications/Safari.app/Contents/MacOS/Safari", new String[0]));
+    }
+
+    @Test void browserShortcutsRequireBoundBrowserAndFreshFrame() throws Exception {
+        try (var t = turn()) {
+            view(t);
+            assertThrows(IllegalStateException.class, () -> t.window("new_tab", null));
+            assertThrows(IllegalStateException.class, () -> t.window("address_bar", null));
+            assertTrue(io.events.isEmpty());
+        }
+    }
+
+    @Test void personalBrowserPinsTheChosenProcessForTheWholeTurn() throws Exception {
+        Fake browser = new Fake() {
+            @Override public Browser personalBrowser() { return new Browser("Test", pid); }
+        };
+        browser.pid = ProcessHandle.current().pid();
+        try (var t = new ComputerTurn("localhost", browser, browser)) {
+            t.usePersonalBrowser();
+            assertTrue(t.conversationContext().contains("target=" + browser.pid));
+            assertThrows(IllegalStateException.class, () -> t.window("new_tab", null));
+            assertThrows(IllegalArgumentException.class, () -> t.window("activate", "99999999"));
+            assertTrue(browser.events.isEmpty());
+        }
+    }
+
     @Test
     void taskGrantSkipsRepeatPromptsButNeverWindowLists(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
             throws Exception {
@@ -434,6 +467,181 @@ class ComputerTurnTest {
     }
 
     @Test
+    void toolbarHintsUseImageCoordinatesWithoutFabricatingRefs() {
+        var area = new Rectangle(1000, 500);
+        var win = new Desktop.Window(42, "Notes", "Main", area, false, List.of());
+        var raw = io.createScreenCapture(area);
+        Graphics2D g = raw.createGraphics();
+        try {
+            g.setColor(Color.WHITE);
+            g.fillRect(800, 420, 40, 40);
+            g.drawLine(0, 392, 999, 392);
+        } finally {
+            g.dispose();
+        }
+        var f = ScreenFrame.create(1, win, area, raw, 500);
+        String hints = f.toolbarLandmarks();
+        assertTrue(hints.contains("Bottom strip (right to left): (410,219)"), hints);
+        assertTrue(f.refs().isEmpty());
+    }
+
+    @Test
+    void closeControlRequiresDedicatedWindowCommandEvenByCoordinates() {
+        var area = new Rectangle(400, 300);
+        var win = new Desktop.Window(42, "Editor", "Document", area, false,
+                List.of(new Desktop.Element("AXCloseButton", "", new Rectangle(5, 5, 16, 16))));
+        var f = ScreenFrame.create(1, win, area, io.createScreenCapture(area), 400);
+        assertThrows(IllegalArgumentException.class, () -> ComputerTurn.validate(f, List.of(click)));
+        var xy = new ComputerTurn.Action("click", null, 12, 12, null, null, null, null, null, null);
+        assertThrows(IllegalArgumentException.class, () -> ComputerTurn.validate(f, List.of(xy)));
+    }
+
+    @Test
+    void nonFocusingMenuAfterLeftClickObservesParentInsteadOfStoppingOrClosing() throws Exception {
+        var desktop = new Fake() {
+            @Override public List<AppWindow> appWindows(long appPid) {
+                var main = new AppWindow("demo", front(false).bounds());
+                return clicks == 0 ? List.of(main) : List.of(main,
+                        new AppWindow("", new Rectangle(-1000, 100, 440, 240)));
+            }
+            @Override public void selectAppWindow(long appPid, AppWindow selected) {
+                events.add("raise");
+            }
+        };
+        try (var t = new ComputerTurn("localhost", desktop, desktop)) {
+            view(t);
+            var left = new ComputerTurn.Action("left_click", "e1", null, null, null, null, null, null, null, null);
+            String result = t.action(1, List.of(left, click));
+            assertEquals(1, desktop.clicks);
+            assertTrue(desktop.events.contains("raise"));
+            assertTrue(result.contains("原窗口仍在前台") && result.contains("frame=2"), result);
+            assertTrue(t.pendingWindowReview().isEmpty());
+            assertFalse(t.stopped());
+        }
+    }
+
+    @Test
+    void newPopupBlocksFurtherClicksUntilDecisionAndVerifiedReturn() throws Exception {
+        class WithPopup extends Fake {
+            final AppWindow parent = new AppWindow("demo", new Rectangle(-1600, 10, 1600, 600));
+            final AppWindow child = new AppWindow("Options", new Rectangle(-900, 50, 400, 350));
+            boolean open, selected, takesFocus;
+            @Override public void mouseRelease(int mask) {
+                super.mouseRelease(mask);
+                open = true;
+                selected = takesFocus;
+            }
+            @Override public Window front(boolean elements) {
+                return selected ? new Window(pid, "Notes", child.title(), child.bounds(), false, List.of())
+                        : super.front(elements);
+            }
+            @Override public List<AppWindow> appWindows(long appPid) {
+                return open ? List.of(child, parent) : List.of(parent);
+            }
+            @Override public void selectAppWindow(long appPid, AppWindow target) {
+                assertEquals(child, target);
+                selected = true;
+            }
+            @Override public void closeAppWindow(Window target) {
+                assertTrue(open && selected);
+                assertEquals(child.title(), target.title());
+                selected = open = false;
+            }
+        }
+        for (int scenario = 0; scenario < 3; scenario++) {
+            boolean keep = scenario == 0;
+            var desktop = new WithPopup();
+            desktop.takesFocus = scenario == 2;
+            try (var t = new ComputerTurn("localhost", desktop, desktop)) {
+                view(t);
+                var result = t.action(1, List.of(click, click));
+                assertTrue(result.contains("keep_popup") && result.contains("title=Options"), result);
+                assertTrue(t.pendingWindowReview().contains("close_window"));
+                assertTrue(t.action(2, List.of(click)).startsWith("Skipped"));
+                assertEquals(1, desktop.clicks);
+                assertThrows(IllegalStateException.class, () -> t.window("activate", "Notes"));
+                if (keep) {
+                    t.window("keep_popup", "current");
+                    assertTrue(view(t).contains("title=Options"));
+                    assertTrue(desktop.open);
+                } else {
+                    String back = t.window("close_window", "current");
+                    assertTrue(back.contains("title=demo") && back.contains("frame=3"), back);
+                    assertFalse(desktop.open);
+                    assertThrows(IllegalStateException.class, () -> t.action(2, List.of(click)));
+                }
+                assertEquals("", t.pendingWindowReview());
+            }
+        }
+    }
+
+    @Test
+    void popupDetectionRejectsAmbiguousOrReplacedWindows() {
+        var main = new Desktop.AppWindow("Main", new Rectangle(0, 0, 600, 600));
+        var other = new Desktop.AppWindow("Other", new Rectangle(70, 140, 350, 200));
+        assertNull(ComputerTurn.addedWindow(List.of(), List.of(main)));
+        assertNull(ComputerTurn.addedWindow(List.of(main), List.of(other)));
+        assertNull(ComputerTurn.addedWindow(List.of(main), List.of(main, other, other)));
+        assertNull(ComputerTurn.addedWindow(List.of(main), List.of(main, main)));
+        assertEquals(other, ComputerTurn.addedWindow(List.of(main), List.of(other, main)));
+    }
+
+    @Test
+    void persistentSameAppPopupRaisesOnlyOriginalWindowWithoutReplayingClick() throws Exception {
+        var popup = new Fake() {
+            boolean raised;
+            final AppWindow original = new AppWindow("demo", new Rectangle(-1600, 10, 1600, 600));
+            @Override public Window front(boolean elements) {
+                if (clicks == 0 || raised) return super.front(elements);
+                return new Window(pid, "Notes", "Other", new Rectangle(-800, 80, 400, 350), false, List.of());
+            }
+            @Override public List<AppWindow> appWindows(long appPid) {
+                assertEquals(pid, appPid);
+                return List.of(new AppWindow("Other", new Rectangle(-800, 80, 400, 350)), original);
+            }
+            @Override public void selectAppWindow(long appPid, AppWindow target) {
+                assertEquals(pid, appPid);
+                assertEquals(original, target);
+                raised = true;
+            }
+            @Override public BufferedImage createScreenCapture(Rectangle area) {
+                assertTrue(clicks == 0 || raised);
+                return super.createScreenCapture(area);
+            }
+        };
+        try (var t = new ComputerTurn("localhost", popup, popup)) {
+            view(t);
+            var result = t.action(1, List.of(click, click));
+            assertTrue(result.contains("frame=2"), result);
+            assertTrue(popup.raised);
+            assertEquals(1, popup.clicks);
+            assertTrue(t.action(2, List.of(click)).contains("画面几乎未变"));
+        }
+    }
+
+    @Test
+    void popupDoesNotRaiseAnAmbiguousWindow() throws Exception {
+        var popup = new Fake() {
+            @Override public Window front(boolean elements) {
+                if (clicks == 0) return super.front(elements);
+                return new Window(pid, "Notes", "Other", new Rectangle(-800, 80, 400, 350), false, List.of());
+            }
+            @Override public List<AppWindow> appWindows(long appPid) {
+                return Collections.nCopies(2, new AppWindow("demo", new Rectangle(-1600, 10, 1600, 600)));
+            }
+            @Override public void selectAppWindow(long appPid, AppWindow target) {
+                fail("Ambiguous window");
+            }
+        };
+        try (var t = new ComputerTurn("localhost", popup, popup)) {
+            view(t);
+            assertThrows(IllegalStateException.class, () -> t.action(1, List.of(click)));
+            assertTrue(t.stopped());
+            assertEquals(1, popup.clicks);
+        }
+    }
+
+    @Test
     void transientPopupRestoresFreshFrameWithoutReplayingClicks() throws Exception {
         Fake withPopup = new Fake() {
             int popupPolls;
@@ -465,6 +673,36 @@ class ComputerTurnTest {
             assertThrows(IllegalStateException.class, () -> t.action(1, List.of(click)));
             assertTrue(t.action(2, List.of(click)).contains("Executed 1/1"));
             assertEquals(2, withPopup.clicks);
+        }
+    }
+
+    @Test
+    void onlyUnambiguousWindowCoordinatesInsideTheApprovedCropAreAccepted() {
+        var win = io.front(true);
+        var visible = new Rectangle(-1500, 10, 1200, 600);
+        var crop = new Rectangle(-800, 560, 250, 50);
+        var f = ScreenFrame.create(1, win, crop, visible, io.createScreenCapture(crop), 800);
+        assertEquals(new Point(-750, 580), f.point(null, 50, 20));
+        assertEquals(f.point(null, 50, 20), f.point(null, 750, 570));
+        assertThrows(IllegalArgumentException.class, () -> f.point(null, 750, 20));
+        assertThrows(IllegalArgumentException.class, () -> f.point(null, 950, 570));
+        assertThrows(IllegalArgumentException.class, () -> f.point(null, Integer.MAX_VALUE, 570));
+        var scaled = ScreenFrame.create(2, win, crop, visible, io.createScreenCapture(crop), 125);
+        assertThrows(IllegalArgumentException.class, () -> scaled.point(null, 750, 570));
+    }
+
+    @Test
+    void cropAtWindowEdgesPreservesOriginAndRejectsOutsideStarts() throws Exception {
+        try (var t = turn()) {
+            String detail = t.view(1, 1550, 560, 528, 120);
+            assertTrue(detail.contains("region=50x40 origin=1550,560 visible=1600x600"), detail);
+            assertTrue(detail.contains("image=50x40"), detail);
+            var edge = new ComputerTurn.Action("click", null, 49, 39, null, null, null, null, null, null);
+            t.action(1, List.of(edge));
+            assertEquals(new Point(-1, 609), io.pointer);
+            assertThrows(IllegalArgumentException.class, () -> t.view(1, 0, 600, 50, 10));
+            assertThrows(IllegalArgumentException.class, () -> t.view(1, -1, 560, 50, 10));
+            assertThrows(IllegalArgumentException.class, () -> t.view(1, 10, 10, Integer.MAX_VALUE, 10));
         }
     }
 

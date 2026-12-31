@@ -23,11 +23,7 @@ import org.springframework.ai.tool.annotation.Tool;
 import org.springframework.ai.tool.annotation.ToolParam;
 
 /**
- * 浏览器工具 - 通过 Chrome DevTools Protocol (CDP) 连接用户的浏览器。
- *
- * 核心设计：连接用户已有的 Chrome，而不是每次启动新浏览器。
- * 这样可以共享 Cookie、登录状态，用户可以随时介入（验证码等）。
- *
+ * Explicit headless requests only. Personal browser windows are operated by ComputerTurn.
  */
 public class BrowserTool {
 
@@ -61,16 +57,15 @@ public class BrowserTool {
 
     BrowserTool(ToolOutputTruncator truncator, String cdpUrl, Path runtime, Path script) {
         this.truncator = truncator;
-        this.cdpUrl = cdpUrl;
         this.managedEndpoint = CDP_URL.equals(cdpUrl);
+        this.cdpUrl = managedEndpoint ? null : cdpUrl;
         this.runtime = runtime;
-        this.profile = runtime.resolve("profile");
+        this.profile = runtime.resolve(managedEndpoint ? "headless-profile" : "profile");
         this.script = script;
     }
 
-    @Tool(name = "browser_start", description = "Start a Chrome browser with remote debugging enabled, "
-            + "or connect to an existing one. The browser window is VISIBLE so the user can see and interact with it "
-            + "(e.g., solve CAPTCHAs, complete 2FA). Returns the list of open tabs, and reopens the tabs "
+    @Tool(name = "browser_start", description = "Start Polar's isolated headless Chrome for an explicit headless request. "
+            + "It does not share the user's login. Returns the list of open tabs, and reopens the tabs "
             + "from the previous session so page context survives a restart. "
             + "Set force=true ONLY when browser_action/browser_view report the browser is unresponsive "
             + "(CDP connect timeouts): it restarts the DLC-managed Chrome and reopens the current tabs, "
@@ -80,6 +75,8 @@ public class BrowserTool {
             @ToolParam(required = false, description = "Restart the DLC-managed Chrome when it is unresponsive "
                     + "(CDP connect timeouts). Only affects the browser DLC launched, never the user's own Chrome. "
                     + "Default false.") Boolean force) {
+        if (managedEndpoint && !ExecutionContext.headlessRequested())
+            return "Error: 本轮未明确要求无头浏览器，请使用桌面浏览器。";
         try {
             Files.createDirectories(runtime);
             // Serialize startup across DLC instances, in addition to method synchronization.
@@ -111,7 +108,7 @@ public class BrowserTool {
                     Path tmp = runtime.resolve("tmp/chrome");
                     Files.createDirectories(tmp);
                     Path startupLog = runtime.resolve("chrome-startup.log");
-                    List<String> cmd = new ArrayList<>(List.of(executable,
+                    List<String> cmd = new ArrayList<>(List.of(executable, "--headless=new",
                             "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=" + (managedEndpoint ? 0 : CDP_PORT),
                             "--user-data-dir=" + profile,
                             "--disk-cache-size=67108864", "--media-cache-size=33554432",
@@ -348,6 +345,8 @@ public class BrowserTool {
      * back. Returns {@code null} when connected, otherwise the error to surface.</p>
      */
     private String connectIfNeeded() {
+        if (managedEndpoint && !ExecutionContext.headlessRequested())
+            return "Error: 本轮未明确要求无头浏览器，请使用桌面浏览器。";
         if (listTabsViaCdp() != null) return null;
         if (managedEndpoint) {
             String started = browserStart(Boolean.FALSE);
@@ -368,7 +367,7 @@ public class BrowserTool {
         List<String> urls = openTabUrls();
         if (urls == null) return;
         try {
-            Path file = runtime.resolve(TABS_FILE);
+            Path file = runtime.resolve(managedEndpoint ? "headless-tabs.txt" : TABS_FILE);
             if (urls.isEmpty()) {
                 Files.deleteIfExists(file);
                 return;
@@ -384,6 +383,7 @@ public class BrowserTool {
     private List<String> openTabUrls() {
         com.fasterxml.jackson.databind.JsonNode targets;
         try {
+            discoverManagedEndpoint();
             targets = readCdpJson("/json/list");
         } catch (Exception e) {
             return null;
@@ -407,7 +407,7 @@ public class BrowserTool {
 
     List<String> rememberedTabs() {
         try {
-            Path file = runtime.resolve(TABS_FILE);
+            Path file = runtime.resolve(managedEndpoint ? "headless-tabs.txt" : TABS_FILE);
             if (!Files.isRegularFile(file) || Files.size(file) > 8_192) return List.of();
             List<String> urls = new ArrayList<>();
             for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
@@ -425,11 +425,14 @@ public class BrowserTool {
     private void discoverManagedEndpoint() throws Exception {
         if (!managedEndpoint) return;
         Path active = profile.resolve("DevToolsActivePort");
-        if (!Files.isRegularFile(active) || Files.size(active) > 1024) return;
+        if (!Files.isRegularFile(active) || Files.size(active) > 1024)
+            throw new java.io.IOException("No managed headless browser endpoint");
         List<String> lines = Files.readAllLines(active, StandardCharsets.UTF_8);
-        if (lines.size() < 2 || !lines.get(1).startsWith("/devtools/browser/")) return;
+        if (lines.size() < 2 || !lines.get(1).startsWith("/devtools/browser/"))
+            throw new java.io.IOException("Invalid headless endpoint");
         int port = Integer.parseInt(lines.get(0));
-        if (port > 0 && port <= 65535) cdpUrl = "http://127.0.0.1:" + port;
+        if (port < 1 || port > 65535) throw new java.io.IOException("Invalid headless port");
+        cdpUrl = "http://127.0.0.1:" + port;
     }
 
     private com.fasterxml.jackson.databind.JsonNode readCdpJson(String endpoint) throws Exception {
@@ -625,7 +628,7 @@ public class BrowserTool {
 
     @PreDestroy
     public synchronized void closeOwnedBrowser() {
-        rememberTabs();
+        if (ownedChrome != null) rememberTabs();
         ProcessIsolation.destroyTree(ownedChrome);
         ownedChrome = null;
     }

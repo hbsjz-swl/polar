@@ -4,6 +4,20 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 class ToolFailureGuardTest {
+    @Test void desktopRecoveryUsesOnlyDesktopObservationEvenAfterFailedCrops() {
+        var guard = new ToolFailureGuard(true);
+        for (int i = 0; i < 4; i++) guard.record("computer_action", "{}", "Error: " + (char) ('a' + i));
+        String hint = guard.escalateHint();
+        assertTrue(hint.contains("computer_view"));
+        assertFalse(hint.contains("browser_view"));
+        for (int i = 0; i < 4; i++) guard.record("computer_view", "{}", "Error: invalid crop");
+        assertTrue(guard.exhausted());
+        assertNull(guard.blockedReason("computer_view", "{}"));
+        assertNotNull(guard.blockedReason("computer_action", "{}"));
+        assertNotNull(guard.blockedReason("computer_window", "{}"));
+        assertTrue(guard.escalateHint().contains("computer_view"));
+    }
+
     @Test void changingProfilesCannotBypassBrowserStartupLimit() {
         ToolFailureGuard guard = new ToolFailureGuard();
         guard.record("bash_execute", "p.chromium.launch(headless=False, profile='/tmp/a')", "Exit code: 1\nEPERM mkdtemp a");

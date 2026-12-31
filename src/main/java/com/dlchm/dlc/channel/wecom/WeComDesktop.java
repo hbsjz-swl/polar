@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.AssistantMessage;
@@ -33,6 +32,7 @@ import reactor.core.scheduler.Schedulers;
 final class WeComDesktop {
     private static final org.slf4j.Logger log = LoggerFactory.getLogger(WeComDesktop.class);
     interface Reply { void send(String reqId, String streamId, String text, boolean finished); }
+    interface Ordinary { void accept(Session session, String message, boolean headless); }
     interface Factory { ComputerTurn open(String task, String app, String source, String context) throws Exception; }
     private final String owner;
     private final CodingAgent agent;
@@ -77,7 +77,7 @@ final class WeComDesktop {
     boolean enabled() { return !owner.isBlank() && !"unknown".equals(owner); }
 
     synchronized boolean handle(JsonNode body, String req, String text, Runnable stopOrdinary,
-                                Supplier<Session> conversation, BiConsumer<Session, String> ordinary) {
+                                Supplier<Session> conversation, Ordinary ordinary) {
         String sender = body.path("from").path("userid").asText("");
         boolean explicit = text.equals("/computer") || text.startsWith("/computer ");
         boolean direct = "single".equals(body.path("chattype").asText());
@@ -114,7 +114,7 @@ final class WeComDesktop {
         return true;
     }
 
-    private void route(Active run, BiConsumer<Session, String> ordinary) {
+    private void route(Active run, Ordinary ordinary) {
         while (!run.cancelled.get()) {
             List<String> inputs;
             synchronized (this) {
@@ -140,13 +140,13 @@ final class WeComDesktop {
                 if (run.inputs.size() != inputs.size()) continue;
                 log.info("WeCom intent resolved: {}", decision.route());
                 switch (decision.route()) {
-                    case CHAT -> {
+                    case CHAT, HEADLESS -> {
                         record(run, inputs.size() - 1, null);
                         active = null;
-                        ordinary.accept(run.session, task);
+                        ordinary.accept(run.session, task, decision.route() == ConversationIntent.Route.HEADLESS);
                     }
                     case CLARIFY -> complete(run, decision.question());
-                    case DESKTOP -> startDesktop(run, task, decision, context);
+                    case DESKTOP, BROWSER -> startDesktop(run, task, decision, context);
                 }
                 return;
             }
@@ -169,6 +169,7 @@ final class WeComDesktop {
                 ComputerTurn turn = factory.open(task, decision.app(), decision.inheritedRequest(), desktopContext);
                 run.turn = turn;
                 if (run.cancelled.get()) { turn.close(); return Flux.<StreamEvent>empty(); }
+                if (decision.route() == ConversationIntent.Route.BROWSER) turn.usePersonalBrowser();
                 System.out.println("\n[企微] 已启动本机桌面任务，双击 Esc 可停止。");
                 return agent.streamInteractive(turn, task, run.updates);
             } catch (Exception | LinkageError e) {

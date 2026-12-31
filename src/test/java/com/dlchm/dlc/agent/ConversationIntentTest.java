@@ -9,6 +9,31 @@ import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.UserMessage;
 
 class ConversationIntentTest {
+    @Test void bothChannelsSelectPersonalBrowserAndRequireHeadlessEvidenceFromLatestMessage() throws Exception {
+        var history = ConversationIntent.context(List.of(new UserMessage("之前用无头模式")));
+        ConversationIntent.Model web = (rules, context) -> "{\"route\":\"browser\"}";
+        String task = "打开网站看看我的订单";
+        assertEquals(ConversationIntent.Route.BROWSER, ConversationIntent.resolve(web, history, task).route());
+        assertEquals(ConversationIntent.Route.BROWSER, ConversationIntent.resolveTerminal(web, history, task).route());
+        ConversationIntent.Model headless = (rules, context) ->
+                "{\"route\":\"headless\",\"evidence\":\"用无头模式\"}";
+        assertThrows(IllegalArgumentException.class, () -> ConversationIntent.resolve(headless, history, task));
+        assertThrows(IllegalArgumentException.class, () -> ConversationIntent.resolveTerminal(headless, history, task));
+        assertEquals(ConversationIntent.Route.HEADLESS,
+                ConversationIntent.resolveTerminal(headless, history, "请用无头模式查看网页").route());
+    }
+
+    @Test void headlessCapabilityExpiresAfterTurnAndDoesNotReachSubagents() {
+        var session = new com.dlchm.dlc.session.Session("cli", "test");
+        ExecutionContext.run(session, 0, true, () -> {
+            assertTrue(ExecutionContext.headlessRequested());
+            ExecutionContext.run(session, 1, true, () -> assertFalse(ExecutionContext.headlessRequested()));
+            assertTrue(ExecutionContext.headlessRequested());
+        });
+        assertFalse(ExecutionContext.headlessRequested());
+        ExecutionContext.run(session, 0, false, () -> assertFalse(ExecutionContext.headlessRequested()));
+    }
+
     @Test
     void terminalRetryReceivesAppTurnAfterOlderWebTask() throws Exception {
         String request = "给我打开它";

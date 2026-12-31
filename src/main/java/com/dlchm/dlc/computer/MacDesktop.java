@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /** AX Copy/Create results are owned by the caller. Array entries are borrowed. */
 final class MacDesktop implements Desktop {
@@ -79,7 +80,11 @@ final class MacDesktop implements Desktop {
     private static final AppName WECHAT = new AppName("WeChat", "com.tencent.xinWeChat");
     private static final AppName WECOM = new AppName("企业微信", "com.tencent.WeWorkMac");
     private static final Map<String, AppName> APP_NAMES = Map.of(
-            "微信", WECHAT, "wechat", WECHAT, "企业微信", WECOM, "企微", WECOM, "wecom", WECOM);
+            "微信", WECHAT, "wechat", WECHAT, "企业微信", WECOM, "企微", WECOM, "wecom", WECOM,
+            "chrome", new AppName("Google Chrome", "com.google.Chrome"),
+            "edge", new AppName("Microsoft Edge", "com.microsoft.edgemac"));
+    private static final Set<String> BROWSERS = Set.of("Safari", "Google Chrome", "Microsoft Edge",
+            "Firefox", "Brave Browser", "Arc", "Chromium", "Opera", "Vivaldi", "Dia", "Orion");
     private static final String RESOLVE_APP = """
             function run(argv) {
                 ObjC.import('AppKit');
@@ -172,8 +177,11 @@ final class MacDesktop implements Desktop {
     private void walk(Pointer el, List<Element> elements, int depth) {
         if (depth > 12 || ++visited > 300 || elements.size() >= 80 || System.nanoTime() > deadline)
             return;
-        if ("AXSecureTextField".equals(text(el, "AXSubrole"))) return;
+        String subrole = text(el, "AXSubrole");
+        if ("AXSecureTextField".equals(subrole)) return;
         String role = text(el, "AXRole");
+        if ("AXButton".equals(role) && Set.of("AXCloseButton", "AXMinimizeButton", "AXZoomButton",
+                "AXFullScreenButton").contains(subrole)) role = subrole;
         if (!List.of("AXGroup", "AXWindow", "AXSplitGroup", "AXScrollArea", "AXWebArea")
                 .contains(role)) {
             String label = text(el, "AXTitle");
@@ -334,9 +342,46 @@ final class MacDesktop implements Desktop {
     }
 
     @Override
+    public synchronized Browser personalBrowser() throws Exception {
+        // WindowServer order picks the most recently visible browser without reading tab titles.
+        Pointer list = ax.CGWindowListCopyWindowInfo(1 | 16, 0);
+        try {
+            if (list != null) for (int i = 0; i < cf.CFArrayGetCount(list); i++) {
+                Pointer item = cf.CFArrayGetValueAtIndex(list, i);
+                if (number(item, "kCGWindowLayer") != 0) continue;
+                int pid = number(item, "kCGWindowOwnerPID");
+                var process = ProcessHandle.of(pid);
+                if (process.isEmpty()) continue;
+                var info = process.get().info();
+                String name = browserName(info.command().orElse(""), info.arguments().orElse(new String[0]));
+                if (name != null) return new Browser(name, pid);
+            }
+        } finally {
+            release(list);
+        }
+        String bundle = Desktop.run("查询系统默认浏览器", "/usr/bin/osascript", "-l", "JavaScript", "-e",
+                "ObjC.import('AppKit'); $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL("
+                        + "$.NSURL.URLWithString('https://example.invalid')).lastPathComponent.js");
+        String name = bundle.replaceFirst("\\.app$", "");
+        if (!BROWSERS.contains(name)) throw new IllegalStateException("无法核验默认浏览器，请指定要操作的浏览器。");
+        return new Browser(name, runningPid(name));
+    }
+
+    static String browserName(String command, String[] args) {
+        if (!Desktop.personalProfile(args)) return null;
+        for (String name : BROWSERS) {
+            String suffix = "/" + name + ".app/Contents/MacOS/" + name;
+            if (command.equalsIgnoreCase("/Applications" + suffix)
+                    || command.equalsIgnoreCase("/System/Applications" + suffix)) return name;
+        }
+        return null;
+    }
+
+    @Override
     public long runningPid(String name) {
         try (var processes = ProcessHandle.allProcesses()) {
             var matches = processes.filter(p -> matchesApplication(p.info().command().orElse(null), name))
+                    .filter(p -> Desktop.personalProfile(p.info().arguments().orElse(new String[0])))
                     .mapToLong(ProcessHandle::pid).limit(2).toArray();
             if (matches.length > 1) throw new IllegalStateException("找到多个同名应用，请指定进程号");
             return matches.length == 1 ? matches[0] : 0;
@@ -384,7 +429,8 @@ final class MacDesktop implements Desktop {
         try {
             ax.AXUIElementSetMessagingTimeout(app, .4f);
             window = get(app, "AXFocusedWindow");
-            if (window == null || !matchingSurface(bounds(window), target.bounds()))
+            if (window == null || !matchingSurface(bounds(window), target.bounds())
+                    || !target.title().equals(text(window, "AXTitle")))
                 throw new Desktop.FocusUnavailable("需要关闭的窗口已改变，请先重新观察");
             close = get(window, "AXCloseButton");
             Pointer press = names.computeIfAbsent("AXPress", k -> cf.CFStringCreateWithCString(null, k, UTF8));

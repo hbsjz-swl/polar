@@ -11,6 +11,15 @@ import org.junit.jupiter.api.io.TempDir;
 class BrowserToolTest {
     @TempDir Path runtime;
 
+    @Test void managedBrowserIsOptInAndDoesNotReuseLegacyTabs() throws Exception {
+        var browser = new BrowserTool(new ToolOutputTruncator(4000), "http://127.0.0.1:9222", runtime);
+        java.nio.file.Files.writeString(runtime.resolve("last-tabs.txt"), "https://example.com");
+        assertTrue(browser.rememberedTabs().isEmpty());
+        assertTrue(browser.browserStart().contains("未明确要求"));
+        assertTrue(browser.browserAction("[]", null, null).contains("未明确要求"));
+        assertFalse(java.nio.file.Files.exists(runtime.resolve("launch.lock")));
+    }
+
     @Test void parsesEscapedTitlesAndExcludesWorkerTargets() throws Exception {
         BrowserTool tool = new BrowserTool(new ToolOutputTruncator(4000), "http://127.0.0.1:1", runtime);
         String tabs = tool.formatTabs("[{\"type\":\"service_worker\",\"title\":\"worker\",\"url\":\"worker.js\"},"

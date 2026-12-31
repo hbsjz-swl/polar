@@ -15,10 +15,16 @@ record ScreenFrame(
         int id,
         Desktop.Window window,
         Rectangle area,
+        Rectangle visible,
         BufferedImage image,
         Map<String, Desktop.Element> refs) {
     static ScreenFrame create(
             int id, Desktop.Window window, Rectangle area, BufferedImage raw, int maxWidth) {
+        return create(id, window, area, area, raw, maxWidth);
+    }
+
+    static ScreenFrame create(int id, Desktop.Window window, Rectangle area, Rectangle visible,
+                              BufferedImage raw, int maxWidth) {
         double scale =
                 Math.min(1, Math.min((double) maxWidth / raw.getWidth(), 1600d / raw.getHeight()));
         int w = Math.max(1, (int) Math.round(raw.getWidth() * scale)),
@@ -37,7 +43,7 @@ record ScreenFrame(
             if (!e.bounds().isEmpty() && area.contains(e.bounds()))
                 refs.put("e" + (refs.size() + 1), e);
         }
-        return new ScreenFrame(id, window, area, image, refs);
+        return new ScreenFrame(id, window, area, visible, image, refs);
     }
 
     Point point(String ref, Integer x, Integer y) {
@@ -50,12 +56,17 @@ record ScreenFrame(
                             : "仅可用本画面列出的编号；看不清时先重新观察。"));
             return new Point((int) e.bounds().getCenterX(), (int) e.bounds().getCenterY());
         }
-        if (x == null
-                || y == null
-                || x < 0
-                || y < 0
-                || x >= image.getWidth()
-                || y >= image.getHeight()) throw new IllegalArgumentException("坐标超出截图");
+        if (x == null || y == null || x < 0 || y < 0)
+            throw new IllegalArgumentException("请在截图内提供非负的 x,y 坐标");
+        if (x >= image.getWidth() || y >= image.getHeight()) {
+            // Some models retain the visible-window origin after zooming. Only accept an
+            // unscaled crop when both axes are inside it and image-local coordinates are impossible.
+            Rectangle crop = new Rectangle(area.x - visible.x, area.y - visible.y, area.width, area.height);
+            if (!area.equals(visible) && image.getWidth() == area.width && image.getHeight() == area.height
+                    && crop.contains(x, y)) return new Point(visible.x + x, visible.y + y);
+            throw new IllegalArgumentException("坐标超出截图，未执行操作。frame=" + id + " 的截图坐标范围为 x=0.."
+                    + (image.getWidth() - 1) + ", y=0.." + (image.getHeight() - 1) + "。请以当前截图左上角为原点。");
+        }
         return new Point(
                 area.x + (int) ((x + 0.5) * area.width / image.getWidth()),
                 area.y + (int) ((y + 0.5) * area.height / image.getHeight()));
@@ -92,6 +103,60 @@ record ScreenFrame(
                             .append('\n');
                 });
         return out.toString();
+    }
+
+    /** Locate isolated marks in toolbar strips, without inferring their meaning or creating AX refs. */
+    String toolbarLandmarks() {
+        int w = image.getWidth(), h = image.getHeight();
+        if (w < 24 || h < 24 || refs.size() >= 8) return "";
+        int band = h < 152 ? h : Math.min(76, h / 4);
+        StringBuilder result = new StringBuilder();
+        for (int top : band == h ? new int[] {0} : new int[] {h - band, 0}) {
+            // Include horizontal edges of solid icons but exclude long toolbar separators.
+            boolean[] separator = new boolean[band];
+            for (int y = top + 1; y < top + band - 1; y++) {
+                int run = 0;
+                for (int x = 1; x < w - 1; x++) {
+                    run = verticalEdge(x, y) ? run + 1 : 0;
+                    if (run > 44) {
+                        separator[y - top] = true;
+                        break;
+                    }
+                }
+            }
+            Rectangle cluster = null;
+            int count = 0;
+            for (int x = w - 2; x >= -6 && count < 8; x--) {
+                if (cluster != null && cluster.x - x > 5) {
+                    if (cluster.width >= 10 && cluster.height >= 10 && cluster.width <= 44 && cluster.height <= 44
+                            && cluster.width * 2 >= cluster.height && cluster.height * 2 >= cluster.width) {
+                        if (count++ == 0) result.append(band == h ? "\nCrop" : top == 0 ? "\nTop" : "\nBottom")
+                                .append(" strip (right to left):");
+                        result.append(" (").append((int) cluster.getCenterX()).append(',')
+                                .append((int) cluster.getCenterY()).append(')');
+                    }
+                    cluster = null;
+                }
+                if (x < 1) continue;
+                for (int y = top + 1; y < top + band - 1; y++) {
+                    if (Math.abs(luma(x + 1, y) - luma(x - 1, y)) < 45
+                            && (separator[y - top] || !verticalEdge(x, y))) continue;
+                    if (cluster == null) cluster = new Rectangle(x, y, 1, 1);
+                    else cluster.add(x, y);
+                }
+            }
+        }
+        return result.isEmpty() ? "" : "Visual landmarks only (image x,y; omit ref). Verify each icon in the image before use."
+                + result + "\n";
+    }
+
+    private boolean verticalEdge(int x, int y) {
+        return Math.abs(luma(x, y + 1) - luma(x, y - 1)) >= 45;
+    }
+
+    private int luma(int x, int y) {
+        int rgb = image.getRGB(x, y);
+        return ((rgb >> 16 & 255) + 2 * (rgb >> 8 & 255) + (rgb & 255)) / 4;
     }
 
     /** Divide the approved view into overlapping regions so small controls remain legible. */

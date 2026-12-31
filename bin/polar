@@ -21,6 +21,10 @@ if [ "${1:-}" = "upgrade" ]; then
         && curl -fLsS --retry 2 --connect-timeout 15 \
             -o "$TEMP_DIR/dlc.jar" "$RELEASE_ASSET_URL"; then
         SOURCE="GitHub Release"
+    elif [ -f "$DLC_JAR" ]; then
+        # The repository JAR only bootstraps old launchers. It can predate the installed build.
+        echo "  Error: Release download failed. Keeping the installed Polar JAR. Retry 'polar upgrade' later." >&2
+        exit 1
     elif command -v git >/dev/null 2>&1 \
         && git clone --depth 1 "$GIT_REPO_URL" "$TEMP_DIR/repository" -q 2>/dev/null \
         && [ -f "$TEMP_DIR/repository/dlc.jar" ]; then

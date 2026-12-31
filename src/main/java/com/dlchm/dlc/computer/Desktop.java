@@ -43,6 +43,31 @@ interface Desktop extends AutoCloseable {
 
     record Launch(String target, java.nio.file.Path executable) {}
     record AppWindow(String title, Rectangle bounds) {}
+    record Browser(String name, long pid) {}
+
+    default Browser personalBrowser() throws Exception {
+        try (var processes = ProcessHandle.allProcesses()) {
+            var browsers = processes.filter(p -> {
+                String command = p.info().command().orElse("");
+                String name = Path.of(command).getFileName().toString().toLowerCase(java.util.Locale.ROOT);
+                return name.matches("(chrome|msedge|firefox|brave|chromium)(\\.exe)?")
+                        && personalProfile(p.info().arguments().orElse(new String[0]));
+            }).limit(2).toList();
+            if (browsers.size() == 1) return new Browser("browser", browsers.get(0).pid());
+        }
+        throw new IllegalStateException("无法唯一核验日常浏览器，请指定浏览器名称。");
+    }
+
+    static boolean personalProfile(String[] arguments) {
+        for (String argument : arguments) {
+            if (argument.startsWith("--headless") || argument.startsWith("--type=")
+                    || argument.startsWith("--user-data-dir=") || argument.equals("--user-data-dir")
+                    || argument.equals("--enable-automation") || argument.equals("--incognito")
+                    || argument.equals("--guest") || argument.equals("-headless")
+                    || argument.equals("-contentproc")) return false;
+        }
+        return true;
+    }
 
     default List<AppWindow> appWindows(long pid) throws Exception {
         throw new IllegalStateException("当前平台不支持读取单个应用的窗口");

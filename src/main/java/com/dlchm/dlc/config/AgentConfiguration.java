@@ -213,7 +213,11 @@ public class AgentConfiguration {
         callbacks.add(taskTool);
         callbacks.add(taskOutputTool);
         ToolCallbackProvider combined = () -> callbacks.toArray(ToolCallback[]::new);
-        return new ObservingToolCallbackProvider(combined, new ToolCallTimingListener());
+        var observed = new ObservingToolCallbackProvider(combined, new ToolCallTimingListener());
+        return () -> java.util.Arrays.stream(observed.getToolCallbacks())
+                .filter(tool -> !tool.getToolDefinition().name().startsWith("browser_")
+                        || com.dlchm.dlc.agent.ExecutionContext.headlessRequested())
+                .toArray(ToolCallback[]::new);
     }
 
     private List<SubagentReference> specialistReferences() {

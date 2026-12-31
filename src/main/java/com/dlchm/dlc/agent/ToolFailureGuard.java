@@ -13,7 +13,7 @@ final class ToolFailureGuard {
      * model can still look at the real state instead of guessing on a dead turn.
      */
     static final Set<String> READ_ONLY = Set.of(
-            "browser_view", "read_file", "glob_search", "grep_search", "list_skills", "memory_read");
+            "computer_view", "browser_view", "read_file", "glob_search", "grep_search", "list_skills", "memory_read");
 
     /** Failures this turn that each ask for a full re-observation before more guessing. */
     private static final int REOBSERVE_AT = 4;
@@ -55,6 +55,10 @@ final class ToolFailureGuard {
     private int escalationLevel;
     private int emittedEscalation;
     private boolean exhausted;
+    private final boolean desktop;
+
+    ToolFailureGuard() { this(false); }
+    ToolFailureGuard(boolean desktop) { this.desktop = desktop; }
 
     boolean exhausted() { return exhausted; }
 
@@ -96,6 +100,9 @@ final class ToolFailureGuard {
         if (exhausted) escalationLevel = Math.max(escalationLevel, 2);
         if (escalationLevel <= emittedEscalation) return null;
         emittedEscalation = escalationLevel;
+        if (desktop) return escalationLevel >= 2
+                ? "[系统提示] 桌面操作预算已耗尽。仅用 computer_view 核实当前结果，报告已完成部分和阻塞原因。"
+                : "[系统提示] 多次桌面操作失败。用 computer_view 重新观察目标应用，核对窗口、控件和最新画面坐标，换一条有依据的可逆路径。";
         return escalationLevel >= 2 ? WRAP_UP_HINT : REOBSERVE_HINT;
     }
 
@@ -149,6 +156,7 @@ final class ToolFailureGuard {
             return "Error: Browser startup failed twice. Further launches are blocked this turn. Use browser_view to check an existing connection; do not change profiles, delete locks or open more windows.";
         }
         if (blockedFamilies.contains(familyOf(name, arguments))) {
+            if (desktop) return "Error: 此桌面工具已多次发生同类错误。停止重复操作，核实已有结果并说明阻塞原因。";
             return "Error: '" + name + "' has failed repeatedly with the same kind of error this turn. "
                     + "Do not retry it with another variation. Switch to a different approach, or use a read-only "
                     + "tool (browser_view / read_file / grep_search) to re-observe the real state first.";
@@ -196,7 +204,7 @@ final class ToolFailureGuard {
         if (startup) browserStartupFailures++;
         String family = startup ? "browser-startup" : name;
         int count = failures.merge(family + "|" + category, 1, Integer::sum);
-        if (count >= 4) blockedFamilies.add(family);
+        if (count >= 4 && !"computer_view".equals(name)) blockedFamilies.add(family);
         exhausted |= consecutive >= 6 || count >= 4;
     }
 

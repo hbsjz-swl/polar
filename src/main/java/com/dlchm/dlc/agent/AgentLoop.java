@@ -222,6 +222,8 @@ public final class AgentLoop {
                 // rule that holds for every turn, not a restatement of this goal.
                 + GoalCompletion.instruction()
                 + "\n工作区中的 PNG、JPEG 截图直接用 read_file(filePath) 查看，无需启动浏览器或导航到 file://。"
+                + (ExecutionContext.headlessRequested() ? "\n用户本轮明确要求无头模式。仅用内置 browser_* 工具访问网页。"
+                        : "\n未启用无头模式。不要用脚本启动浏览器或读取个人配置。如果需要浏览器，请使用交互终端的桌面模式。")
                 + "桌面控制使用 /computer，禁止用 shell 绕过授权。\n";
         List<Message> messages = new ArrayList<>();
         messages.add(new SystemMessage(system));
@@ -250,7 +252,7 @@ public final class AgentLoop {
         String stalledUrl = null;
         int sameUrlStreak = 0;
         Set<String> stallAdvised = new HashSet<>();
-        ToolFailureGuard failureGuard = new ToolFailureGuard();
+        ToolFailureGuard failureGuard = new ToolFailureGuard(computer != null);
         // Cooperative stop: the loop only unwinds between iterations, where the
         // transcript is at a message boundary. Mid-tool-call it would strand a tool
         // call the next request cannot replay.
@@ -306,7 +308,8 @@ public final class AgentLoop {
             // `system` is the pristine template, so it never already carries the marker.
             String systemWithGoal = system + (computer == null ? taskState.render() : "")
                     + new GoalContract(input, MAX_ITERATIONS).render(step, turnGuard.toolCallsUsed())
-                    + latestToolFeedback;
+                    + latestToolFeedback
+                    + (computer == null ? "" : computer.pendingWindowReview());
             var options = model.getOptions().mutate()
                     .toolCallbacks(List.of(active)).build();
             // Sanitise the final request list, including a flattened text replay:
@@ -552,7 +555,7 @@ public final class AgentLoop {
                 if (missingDesktopWindow) {
                     hint.append("[系统提示] 当前未核验到任务应用的前台窗口。若用户已明确目标应用，下一步用 computer_window 的 open "
                             + "重新打开这个应用，再调用 computer_view 核对。不要用 list 探测其他应用，也别反复观察无效窗口。\n");
-                } else if (obstructed) {
+                } else if (computer == null && obstructed) {
                     // Checked before locatorMiss on purpose. The element resolved and
                     // is visible — only the click was refused — so the generic advice
                     // must not tell the model to abandon refs, which is what used to
@@ -568,7 +571,10 @@ public final class AgentLoop {
                                     + "再用这个 ref 操作；禁止再凭猜测写新的 CSS selector。\n");
                 }
                 if (!failedTools.isEmpty()) {
-                    hint.append(repeatedFailure
+                    if (computer != null) {
+                        if (!failureGuard.exhausted()) hint.append("[系统提示] 结合最新桌面和工具结果核对哪些动作确实发生了。"
+                                + "不熟悉的界面先观察可用控件，每次验证一个可逆步骤。不得重复可能已生效的动作。");
+                    } else hint.append(repeatedFailure
                             ? "[系统提示] 同一工具和参数已重复失败。禁止原样重试，也禁止就此结束回合输出分析或等待确认；必须改用明显不同的策略（换定位方式、换URL、换入口页）继续推进任务。"
                             : "[系统提示] 上轮工具失败。分析路径、参数、权限和环境后，立即采取不同步骤继续执行，不要原样重试，也不要停下等待用户确认。");
                     hint.append('\n').append(String.join("\n", failedTools));
@@ -712,7 +718,7 @@ public final class AgentLoop {
                 if (attempt >= 2 || emitted.get() || sink.isCancelled()
                         || !ModelRequestRetry.transientFailure(e)) throw e;
                 sink.next(new StreamEvent(StreamEvent.Type.TOKEN,
-                        "[模型连接暂时中断，正在重连 " + (attempt + 1) + "/2]\n"));
+                        "[未收到完整模型响应，正在重试 " + (attempt + 1) + "/2]\n"));
                 try { Thread.sleep(1000L * (attempt + 1)); }
                 catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();

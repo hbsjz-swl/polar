@@ -222,7 +222,8 @@ public class WeComChannel implements Channel {
         if (desktop.handle(body, reqId, content, () -> {
             Disposable old = activeStreams.remove(userId);
             if (old != null) old.dispose();
-        }, () -> privateSession(userId), (session, message) -> processAndReply(session, reqId, message, userId))) return;
+        }, () -> privateSession(userId), (session, message, headless) ->
+                processAndReply(session, reqId, message, userId, headless))) return;
         String chatType = body.path("chattype").asText("single");
 
         log.info("WeCom msg from {} ({}): {}", userId, chatType,
@@ -240,7 +241,7 @@ public class WeComChannel implements Channel {
         }
 
         // 异步处理并流式回复
-        processAndReply(session, reqId, content, userId);
+        processAndReply(session, reqId, content, userId, false);
     }
 
     private Session privateSession(String userId) {
@@ -250,11 +251,11 @@ public class WeComChannel implements Channel {
         return sessionManager.getOrCreate("wecom-private:" + bot + ":" + owner, "wecom", userId);
     }
 
-    private void processAndReply(Session session, String reqId, String userMessage, String userId) {
+    private void processAndReply(Session session, String reqId, String userMessage, String userId, boolean headless) {
         String streamId = WeComApiClient.uuid();
         StringBuilder accumulated = new StringBuilder();
 
-        Disposable disposable = agent.stream(session, userMessage)
+        Disposable disposable = agent.streamInteractive(session, userMessage, null, null, headless)
                 .filter(event -> event.type() == StreamEvent.Type.TOKEN)
                 .map(StreamEvent::data)
                 .buffer(java.time.Duration.ofMillis(STREAM_THROTTLE_MS))

@@ -73,11 +73,13 @@ public final class RuntimeCache {
         try (var channel = FileChannel.open(browser.resolve("launch.lock"), StandardOpenOption.CREATE,
                 StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
              var lock = channel.tryLock()) {
-            if (lock == null || BrowserCacheCleaner.inUse(profile)) return;
+            Path headless = browser.resolve("headless-profile");
+            if (lock == null || BrowserCacheCleaner.inUse(profile) || BrowserCacheCleaner.inUse(headless)) return;
             prune(browser.resolve("tmp"), cutoff);
             if (Files.isRegularFile(browser.resolve("chrome-startup.log"), LinkOption.NOFOLLOW_LINKS))
                 removeExpiredFile(browser.resolve("chrome-startup.log"), cutoff);
             BrowserCacheCleaner.prune(profile, cutoff);
+            BrowserCacheCleaner.prune(headless, cutoff);
         } catch (IOException | OverlappingFileLockException | SecurityException e) {
             log.debug("Browser cache cleanup skipped: {}", e.getClass().getSimpleName());
         }
@@ -188,6 +190,21 @@ public final class RuntimeCache {
                 channel.close();
             } catch (IOException ignored) { }
             if (discardWhenDone) prune(directory, Instant.MAX, false);
+            else discardEmptyScratch(directory);
+        }
+    }
+
+    // Most shell commands never create temporary files. Do not retain an empty lease per invocation.
+    private static void discardEmptyScratch(Path directory) {
+        if (!plainDirectory(directory)) return;
+        try {
+            try (var entries = Files.newDirectoryStream(directory)) {
+                for (Path path : entries) if (!path.getFileName().toString().equals(LEASE)) return;
+            }
+            Files.deleteIfExists(directory.resolve(LEASE));
+            Files.deleteIfExists(directory);
+        } catch (IOException | SecurityException ignored) {
+            // A late writer or filesystem lock can leave the directory for the next scheduled pass.
         }
     }
 
